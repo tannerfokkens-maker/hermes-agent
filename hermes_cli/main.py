@@ -2639,6 +2639,93 @@ def _restore_stashed_changes(
     print("  Review `git diff` / `git status` if Hermes behaves unexpectedly.")
     return True
 
+
+def _git_stdout(
+    git_cmd: list[str],
+    cwd: Path,
+    args: list[str],
+    *,
+    check: bool = True,
+) -> str:
+    result = subprocess.run(
+        git_cmd + args,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+    return result.stdout.strip()
+
+
+def _resolve_default_remote_ref(git_cmd: list[str], cwd: Path, remote: str = "origin") -> str:
+    """Return the remote default branch ref, falling back to ``<remote>/main``."""
+    try:
+        ref = _git_stdout(
+            git_cmd,
+            cwd,
+            ["symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"],
+        )
+        return ref or f"{remote}/main"
+    except subprocess.CalledProcessError:
+        return f"{remote}/main"
+
+
+def _resolve_branch_upstream_ref(git_cmd: list[str], cwd: Path) -> Optional[str]:
+    """Return the current branch upstream ref, e.g. ``origin/main``."""
+    try:
+        ref = _git_stdout(
+            git_cmd,
+            cwd,
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        )
+        return ref or None
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _remote_ref_exists(git_cmd: list[str], cwd: Path, remote_ref: str) -> bool:
+    verify = subprocess.run(
+        git_cmd + ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote_ref}"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+    )
+    return verify.returncode == 0
+
+
+def _short_ref_name(remote_ref: str) -> str:
+    _, _, branch = remote_ref.partition("/")
+    return branch or remote_ref
+
+
+def _resolve_update_target(git_cmd: list[str], cwd: Path) -> tuple[str, str, str]:
+    """Choose how ``hermes update`` should advance the current checkout.
+
+    Returns ``(current_branch, target_ref, strategy)`` where strategy is one of:
+    - ``pull_ff_only``: fast-forward the checked out branch from its matching remote branch
+    - ``rebase``: rebase the checked out branch onto the target ref
+    """
+    current_branch = _git_stdout(git_cmd, cwd, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if current_branch == "HEAD":
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=git_cmd + ["rev-parse", "--abbrev-ref", "HEAD"],
+            stderr="Cannot update from detached HEAD. Check out a branch first.",
+        )
+
+    upstream_ref = _resolve_branch_upstream_ref(git_cmd, cwd)
+    if upstream_ref:
+        strategy = "pull_ff_only" if _short_ref_name(upstream_ref) == current_branch else "rebase"
+        return current_branch, upstream_ref, strategy
+
+    branch_remote_ref = f"origin/{current_branch}"
+    if _remote_ref_exists(git_cmd, cwd, branch_remote_ref):
+        return current_branch, branch_remote_ref, "pull_ff_only"
+
+    default_remote_ref = _resolve_default_remote_ref(git_cmd, cwd, "origin")
+    return current_branch, default_remote_ref, "rebase"
+
+
 def _invalidate_update_cache():
     """Delete the update-check cache so ``hermes --version`` doesn't
     report a stale "commits behind" count after a successful update."""
@@ -2686,34 +2773,19 @@ def cmd_update(args):
 
     # Fetch and pull
     try:
-        print("→ Fetching updates...")
         git_cmd = ["git"]
         if sys.platform == "win32":
             git_cmd = ["git", "-c", "windows.appendAtomically=false"]
-        
-        subprocess.run(git_cmd + ["fetch", "origin"], cwd=PROJECT_ROOT, check=True)
-        
-        # Get current branch
-        result = subprocess.run(
-            git_cmd + ["rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        branch = result.stdout.strip()
 
-        # Fall back to main if the current branch doesn't exist on the remote
-        verify = subprocess.run(
-            git_cmd + ["rev-parse", "--verify", f"origin/{branch}"],
-            cwd=PROJECT_ROOT, capture_output=True, text=True,
-        )
-        if verify.returncode != 0:
-            branch = "main"
+        branch, target_ref, strategy = _resolve_update_target(git_cmd, PROJECT_ROOT)
+        target_remote = target_ref.split("/", 1)[0]
+
+        print(f"→ Fetching updates from {target_remote}...")
+        subprocess.run(git_cmd + ["fetch", target_remote], cwd=PROJECT_ROOT, check=True)
 
         # Check if there are updates
         result = subprocess.run(
-            git_cmd + ["rev-list", f"HEAD..origin/{branch}", "--count"],
+            git_cmd + ["rev-list", f"HEAD..{target_ref}", "--count"],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
@@ -2731,11 +2803,22 @@ def cmd_update(args):
         auto_stash_ref = _stash_local_changes_if_needed(git_cmd, PROJECT_ROOT)
         prompt_for_restore = auto_stash_ref is not None and sys.stdin.isatty() and sys.stdout.isatty()
 
-        print("→ Pulling updates...")
+        update_succeeded = False
         try:
-            subprocess.run(git_cmd + ["pull", "--ff-only", "origin", branch], cwd=PROJECT_ROOT, check=True)
+            if strategy == "rebase":
+                print(f"→ Rebasing {branch} onto {target_ref}...")
+                subprocess.run(git_cmd + ["rebase", target_ref], cwd=PROJECT_ROOT, check=True)
+            else:
+                target_remote, target_branch = target_ref.split("/", 1)
+                print(f"→ Pulling updates from {target_ref}...")
+                subprocess.run(
+                    git_cmd + ["pull", "--ff-only", target_remote, target_branch],
+                    cwd=PROJECT_ROOT,
+                    check=True,
+                )
+            update_succeeded = True
         finally:
-            if auto_stash_ref is not None:
+            if auto_stash_ref is not None and update_succeeded:
                 _restore_stashed_changes(
                     git_cmd,
                     PROJECT_ROOT,
@@ -2966,6 +3049,12 @@ def cmd_update(args):
         print("  hermes model              # Select provider and model")
         
     except subprocess.CalledProcessError as e:
+        if 'auto_stash_ref' in locals() and auto_stash_ref is not None:
+            print("⚠ Local changes were stashed before the update and left untouched.")
+            print(f"  Restore them after resolving the update with: git stash apply {auto_stash_ref}")
+        if 'strategy' in locals() and strategy == "rebase":
+            print("  If the rebase stopped on conflicts, resolve them and run: git rebase --continue")
+            print("  Or abort it with: git rebase --abort")
         if sys.platform == "win32":
             print(f"⚠ Git update failed: {e}")
             print("→ Falling back to ZIP download...")

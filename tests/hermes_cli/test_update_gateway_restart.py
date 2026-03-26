@@ -22,7 +22,7 @@ from hermes_cli.main import cmd_update
 
 def _make_run_side_effect(
     branch="main",
-    verify_ok=True,
+    upstream_ref="origin/main",
     commit_count="3",
     systemd_active=False,
     launchctl_loaded=False,
@@ -32,14 +32,15 @@ def _make_run_side_effect(
     def side_effect(cmd, **kwargs):
         joined = " ".join(str(c) for c in cmd)
 
+        # git rev-parse --abbrev-ref --symbolic-full-name @{upstream}
+        if "@{upstream}" in joined:
+            if upstream_ref is None:
+                raise subprocess.CalledProcessError(returncode=128, cmd=cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{upstream_ref}\n", stderr="")
+
         # git rev-parse --abbrev-ref HEAD
         if "rev-parse" in joined and "--abbrev-ref" in joined:
             return subprocess.CompletedProcess(cmd, 0, stdout=f"{branch}\n", stderr="")
-
-        # git rev-parse --verify origin/{branch}
-        if "rev-parse" in joined and "--verify" in joined:
-            rc = 0 if verify_ok else 128
-            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
 
         # git rev-list HEAD..origin/{branch} --count
         if "rev-list" in joined:
