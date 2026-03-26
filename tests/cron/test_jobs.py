@@ -232,6 +232,51 @@ class TestJobCRUD:
         job = create_job(prompt="Test", schedule="30m")
         assert job["deliver"] == "local"
 
+    def test_create_job_uses_cron_default_route(self, tmp_cron_dir, monkeypatch):
+        monkeypatch.setattr(
+            "cron.jobs._load_cron_default_route",
+            lambda: {
+                "model": "qwen3.5-27b",
+                "provider": "custom",
+                "base_url": "http://localhost:1234/v1",
+                "api_mode": "codex_responses",
+                "api_key": "sk-lm-secret",
+            },
+        )
+
+        job = create_job(prompt="Pinned", schedule="30m")
+
+        assert job["model"] == "qwen3.5-27b"
+        assert job["provider"] == "custom"
+        assert job["base_url"] == "http://localhost:1234/v1"
+        assert job["api_mode"] == "codex_responses"
+        assert "api_key" not in job
+
+    def test_explicit_route_overrides_cron_default_route(self, tmp_cron_dir, monkeypatch):
+        monkeypatch.setattr(
+            "cron.jobs._load_cron_default_route",
+            lambda: {
+                "model": "qwen3.5-27b",
+                "provider": "custom",
+                "base_url": "http://localhost:1234/v1",
+                "api_mode": "codex_responses",
+            },
+        )
+
+        job = create_job(
+            prompt="Pinned elsewhere",
+            schedule="30m",
+            model="claude-sonnet-4-6",
+            provider="anthropic",
+            base_url="https://api.anthropic.com",
+            api_mode="anthropic_messages",
+        )
+
+        assert job["model"] == "claude-sonnet-4-6"
+        assert job["provider"] == "anthropic"
+        assert job["base_url"] == "https://api.anthropic.com"
+        assert job["api_mode"] == "anthropic_messages"
+
 
 class TestUpdateJob:
     def test_update_name(self, tmp_cron_dir):

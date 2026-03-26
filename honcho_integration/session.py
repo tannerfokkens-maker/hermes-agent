@@ -110,6 +110,9 @@ class HonchoSessionManager:
         self._dialectic_max_chars: int = (
             config.dialectic_max_chars if config else 600
         )
+        self._include_ai_context: bool = (
+            config.include_ai_context if config else True
+        )
 
         # Async write queue — started lazily on first enqueue
         self._async_queue: queue.Queue | None = None
@@ -570,20 +573,21 @@ class HonchoSessionManager:
 
     def get_prefetch_context(self, session_key: str, user_message: str | None = None) -> dict[str, str]:
         """
-        Pre-fetch user and AI peer context from Honcho.
+        Pre-fetch compact user context from Honcho.
 
-        Fetches peer_representation and peer_card for both peers. search_query
-        is intentionally omitted — it would only affect additional excerpts
-        that this code does not consume, and passing the raw message exposes
-        conversation content in server access logs.
+        Fetches peer_representation and peer_card for the user peer. AI peer
+        context is optional and gated by config. search_query is intentionally
+        omitted — it would only affect additional excerpts that this code does
+        not consume, and passing the raw message exposes conversation content
+        in server access logs.
 
         Args:
             session_key: The session key to get context for.
             user_message: Unused; kept for call-site compatibility.
 
         Returns:
-            Dictionary with 'representation', 'card', 'ai_representation',
-            and 'ai_card' keys.
+            Dictionary with 'representation' and 'card', plus optional
+            'ai_representation' and 'ai_card' keys when enabled.
         """
         session = self._cache.get(session_key)
         if not session:
@@ -607,21 +611,74 @@ class HonchoSessionManager:
         except Exception as e:
             logger.warning("Failed to fetch user context from Honcho: %s", e)
 
-        # Also fetch AI peer's own representation so Hermes knows itself.
-        try:
-            ai_ctx = honcho_session.context(
-                summary=False,
-                tokens=self._context_tokens,
-                peer_target=session.assistant_peer_id,
-                peer_perspective=session.user_peer_id,
-            )
-            ai_card = ai_ctx.peer_card or []
-            result["ai_representation"] = ai_ctx.peer_representation or ""
-            result["ai_card"] = "\n".join(ai_card) if isinstance(ai_card, list) else str(ai_card)
-        except Exception as e:
-            logger.debug("Failed to fetch AI peer context from Honcho: %s", e)
+        if self._include_ai_context:
+            try:
+                ai_ctx = honcho_session.context(
+                    summary=False,
+                    tokens=self._context_tokens,
+                    peer_target=session.assistant_peer_id,
+                    peer_perspective=session.user_peer_id,
+                )
+                ai_card = ai_ctx.peer_card or []
+                result["ai_representation"] = ai_ctx.peer_representation or ""
+                result["ai_card"] = "\n".join(ai_card) if isinstance(ai_card, list) else str(ai_card)
+            except Exception as e:
+                logger.debug("Failed to fetch AI peer context from Honcho: %s", e)
 
         return result
+
+    def get_query_context(
+        self,
+        session_key: str,
+        query: str | None,
+        *,
+        max_tokens: int = 320,
+    ) -> dict[str, str]:
+        """
+        Fetch a small, query-targeted recall slice from Honcho.
+
+        Unlike get_prefetch_context(), this is meant to answer the current
+        user turn. It uses Honcho's search_query path so transient or niche
+        memories can surface after session reset without injecting the entire
+        generic peer representation again.
+
+        Returns:
+            Dict with 'representation' and 'card' keys, or an empty dict when
+            no query is available or retrieval fails.
+        """
+        query_text = (query or "").strip()
+        if not query_text:
+            return {}
+
+        session = self._cache.get(session_key)
+        if not session:
+            return {}
+
+        honcho_session = self._sessions_cache.get(session.honcho_session_id)
+        if not honcho_session:
+            return {}
+
+        token_budget = max(80, min(max_tokens, self._context_tokens or max_tokens))
+        try:
+            ctx = honcho_session.context(
+                summary=False,
+                tokens=token_budget,
+                peer_target=session.user_peer_id,
+                peer_perspective=session.assistant_peer_id,
+                search_query=query_text,
+            )
+            card = ctx.peer_card or []
+            representation = ctx.peer_representation or ""
+            card_text = "\n".join(card) if isinstance(card, list) else str(card)
+            if not representation and not card_text:
+                return {}
+            return {
+                "representation": representation,
+                "card": card_text,
+            }
+        except Exception as e:
+            logger.debug("Honcho get_query_context failed: %s", e)
+            return {}
 
     def migrate_local_history(self, session_key: str, messages: list[dict[str, Any]]) -> bool:
         """

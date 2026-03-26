@@ -301,6 +301,46 @@ class TestRunJobSessionPersistence:
         # But the output log should show the placeholder
         assert "(No response generated)" in output
 
+    def test_run_job_failed_agent_result_returns_error(self, tmp_path):
+        job = {
+            "id": "failed-job",
+            "name": "failed test",
+            "prompt": "do the thing",
+        }
+        fake_db = MagicMock()
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("dotenv.load_dotenv"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value={
+                     "api_key": "test-key",
+                     "base_url": "https://example.invalid/v1",
+                     "provider": "openrouter",
+                     "api_mode": "chat_completions",
+                 },
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {
+                "final_response": "",
+                "completed": False,
+                "failed": True,
+                "error": "Error code: 401 - invalid_api_key",
+            }
+            mock_agent_cls.return_value = mock_agent
+
+            success, output, final_response, error = run_job(job)
+
+        assert success is False
+        assert final_response == ""
+        assert error == "Error code: 401 - invalid_api_key"
+        assert "FAILED" in output
+        assert "invalid_api_key" in output
+        assert "(No response generated)" in output
+
     def test_run_job_sets_auto_delivery_env_from_dotenv_home_channel(self, tmp_path, monkeypatch):
         job = {
             "id": "test-job",
@@ -462,6 +502,95 @@ class TestRunJobPerJobOverrides:
             explicit_base_url="http://127.0.0.1:4000/v1",
         )
         assert mock_agent_cls.call_args.kwargs["model"] == "perplexity/sonar-pro"
+        fake_db.close.assert_called_once()
+
+    def test_job_level_api_mode_override_is_used(self, tmp_path):
+        job = {
+            "id": "responses-job",
+            "name": "responses",
+            "prompt": "hello",
+            "provider": "custom",
+            "base_url": "http://127.0.0.1:4000/v1",
+            "api_mode": "codex_responses",
+        }
+
+        fake_db = MagicMock()
+        fake_runtime = {
+            "provider": "custom",
+            "api_mode": "chat_completions",
+            "base_url": "http://127.0.0.1:4000/v1",
+            "api_key": "***",
+        }
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("dotenv.load_dotenv"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=fake_runtime), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+
+            success, output, final_response, error = run_job(job)
+
+        assert success is True
+        assert error is None
+        assert final_response == "ok"
+        assert "ok" in output
+        assert mock_agent_cls.call_args.kwargs["api_mode"] == "codex_responses"
+        fake_db.close.assert_called_once()
+
+    def test_matching_cron_default_route_supplies_default_api_key(self, tmp_path):
+        job = {
+            "id": "local-qwen-job",
+            "name": "local qwen",
+            "prompt": "hello",
+            "model": "qwen3.5-27b",
+            "provider": "custom",
+            "base_url": "http://localhost:1234/v1",
+            "api_mode": "codex_responses",
+        }
+
+        fake_db = MagicMock()
+        fake_runtime = {
+            "provider": "custom",
+            "api_mode": "codex_responses",
+            "base_url": "http://localhost:1234/v1",
+            "api_key": "lm-key",
+        }
+
+        (tmp_path / "config.yaml").write_text(
+            "cron:\n"
+            "  default_route:\n"
+            "    model: qwen3.5-27b\n"
+            "    provider: custom\n"
+            "    base_url: http://localhost:1234/v1\n"
+            "    api_mode: codex_responses\n"
+            "    api_key: lm-key\n"
+        )
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("dotenv.load_dotenv"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=fake_runtime) as runtime_mock, \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+
+            success, output, final_response, error = run_job(job)
+
+        assert success is True
+        assert error is None
+        assert final_response == "ok"
+        assert "ok" in output
+        runtime_mock.assert_called_once_with(
+            requested="custom",
+            explicit_base_url="http://localhost:1234/v1",
+            explicit_api_key="lm-key",
+        )
         fake_db.close.assert_called_once()
 
 

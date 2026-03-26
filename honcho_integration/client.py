@@ -112,6 +112,8 @@ class HonchoClientConfig:
     write_frequency: str | int = "async"
     # Prefetch budget
     context_tokens: int | None = None
+    # Whether to inject Honcho's AI peer self-context into the turn prompt.
+    include_ai_context: bool = True
     # Dialectic (peer.chat) settings
     # reasoning_level: "minimal" | "low" | "medium" | "high" | "max"
     # Used as the default; prefetch_dialectic may bump it dynamically.
@@ -240,6 +242,11 @@ class HonchoClientConfig:
             host_prefix if host_prefix is not None
             else raw.get("sessionPeerPrefix", False)
         )
+        host_include_ai_context = host_block.get("includeAiContext")
+        include_ai_context = (
+            host_include_ai_context if host_include_ai_context is not None
+            else raw.get("includeAiContext", True)
+        )
 
         return cls(
             host=host,
@@ -258,6 +265,7 @@ class HonchoClientConfig:
             ),
             write_frequency=write_frequency,
             context_tokens=host_block.get("contextTokens") or raw.get("contextTokens"),
+            include_ai_context=bool(include_ai_context),
             dialectic_reasoning_level=(
                 host_block.get("dialecticReasoningLevel")
                 or raw.get("dialecticReasoningLevel")

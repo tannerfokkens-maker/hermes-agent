@@ -25,6 +25,7 @@ import asyncio
 import base64
 import concurrent.futures
 import copy
+from collections import Counter
 import hashlib
 import json
 import logging
@@ -42,7 +43,7 @@ import uuid
 from typing import List, Dict, Any, Optional
 from openai import OpenAI
 import fire
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
@@ -356,6 +357,1300 @@ def _inject_honcho_turn_context(content, turn_context: str):
     return f"{text}\n\n{note}"
 
 
+def _format_duration(delta) -> str:
+    """Render a compact human-readable elapsed duration."""
+    secs = max(0, int(delta.total_seconds()))
+    if secs < 60:
+        return f"{secs}s"
+    mins, secs = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {secs}s"
+    hours, mins = divmod(mins, 60)
+    if hours < 24:
+        return f"{hours}h {mins}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours}h"
+
+
+def _truncate_honcho_text(text: str, max_chars: int) -> str:
+    """Trim oversized Honcho free-text blocks at a word boundary."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) <= max_chars:
+        return cleaned
+
+    clipped = cleaned[: max(0, max_chars - 1)].rstrip()
+    cut = clipped.rfind(" ")
+    if cut >= max_chars // 2:
+        clipped = clipped[:cut].rstrip()
+    return clipped + "..."
+
+
+def _project_honcho_representation(
+    representation: str,
+    user_message: str,
+    *,
+    max_lines: int,
+    max_chars: int,
+) -> str:
+    """Extract a compact, query-relevant slice from Honcho free-text output."""
+    lines = [line.strip() for line in (representation or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+
+    query_tokens = _honcho_query_tokens(user_message)
+    if not query_tokens:
+        return _truncate_honcho_text(representation, max_chars)
+
+    scored: list[tuple[float, int, str]] = []
+    for idx, line in enumerate(lines):
+        line_tokens = _honcho_query_tokens(line)
+        overlap = len(query_tokens & line_tokens)
+        score = float(overlap * 30)
+        lowered = line.lower()
+
+        if overlap:
+            if lowered.startswith("["):
+                score += 18
+            elif lowered.startswith("- "):
+                score += 12
+            elif lowered.startswith("**pattern**"):
+                score += 10
+        else:
+            score -= 24
+
+        if line.startswith("## "):
+            score -= 40
+        elif line.endswith(":"):
+            score -= 20
+
+        score -= min(len(line) / 140.0, 6.0)
+        scored.append((score, idx, line))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+
+    selected: list[tuple[int, str]] = []
+    remaining_chars = max_chars
+    for score, idx, line in scored:
+        if score <= 0:
+            continue
+        if len(selected) >= max_lines:
+            break
+        projected_len = len(line) + (1 if selected else 0)
+        if projected_len > remaining_chars:
+            continue
+        selected.append((idx, line))
+        remaining_chars -= projected_len
+
+    if not selected:
+        return _truncate_honcho_text(representation, max_chars)
+
+    selected.sort(key=lambda item: item[0])
+    return "\n".join(line for _, line in selected)
+
+
+_HONCHO_CARD_STOPWORDS = {
+    "about", "after", "again", "also", "and", "are", "around", "because", "been",
+    "being", "between", "both", "but", "can", "cant", "debug", "does", "dont",
+    "feel", "for", "from", "have", "here", "into", "just", "kind", "like",
+    "more", "need", "now", "really", "some", "that", "than", "their", "them",
+    "there", "these", "they", "this", "turn", "very", "want", "were", "what",
+    "when", "with", "work", "working", "would", "your",
+}
+_HONCHO_TASK_KEYWORDS = {
+    "bug", "cache", "code", "config", "context", "cron", "debug", "error",
+    "fix", "implement", "issue", "kv", "lm", "lmstudio", "model", "patch",
+    "pipeline", "pr", "prompt", "responses", "server", "test", "token", "tool",
+}
+_HONCHO_CASUAL_HINTS = {
+    "blanket", "care", "cozy", "cute", "friend", "gentle", "hello", "hug",
+    "love", "nap", "rest", "sleep", "snack", "soft", "tired", "warm",
+}
+_HONCHO_CARD_BASE_WEIGHTS = {
+    "NAME": 70,
+    "RELATIONSHIP": 82,
+    "LOCATION": 32,
+    "OCCUPATION": 58,
+    "CURRENT FOCUS": 54,
+    "INTERESTS": 34,
+    "EDUCATION": 34,
+    "FAMILY": 24,
+    "PET": 28,
+    "ACADEMIC INTERESTS": 42,
+    "TRAIT": 64,
+    "PREFERENCE": 76,
+    "INSTRUCTION": 80,
+}
+_HONCHO_CARD_CATEGORY_LIMITS = {
+    "identity": 3,
+    "trait": 2,
+    "preference": 2,
+    "instruction": 2,
+    "other": 1,
+}
+_EPISODE_RECALL_TRIGGER_PHRASES = (
+    "do you remember",
+    "remember when",
+    "remember we",
+    "remember that",
+    "recall when",
+    "did we",
+    "when we",
+    "what did we",
+    "what happened when",
+    "yesterday",
+    "last night",
+    "earlier today",
+    "this morning",
+    "this afternoon",
+    "this evening",
+    "tonight",
+    "days ago",
+    "weeks ago",
+    "last week",
+)
+_EPISODE_RECALL_EXCLUDE_PHRASES = (
+    "remember to",
+    "dont forget",
+    "don't forget",
+)
+_EPISODE_MEMORY_HINTS = {
+    "accident", "blanket", "care", "cared", "cozy", "comfort", "comforted",
+    "cuddle", "cuddled", "dream", "dry", "embarrassed", "gentle", "goodnite",
+    "goodnight", "held", "holding", "hug", "hugged", "kiss", "kissed",
+    "morning", "nap", "napped", "nuzzle", "pat", "patted", "poop", "poopy",
+    "pullup", "pullups", "rest", "rested", "safe", "scared", "sleep",
+    "sleeping", "snuggle", "snuggled", "soft", "tired", "tucked", "warm",
+    "wet", "wrapped",
+}
+_EPISODE_RECALL_STOPWORDS = _HONCHO_CARD_STOPWORDS | {
+    "are",
+    "didnt",
+    "did",
+    "does",
+    "done",
+    "forget",
+    "from",
+    "happen",
+    "happened",
+    "have",
+    "last",
+    "night",
+    "past",
+    "recall",
+    "remember",
+    "that",
+    "the",
+    "thing",
+    "things",
+    "today",
+    "was",
+    "were",
+    "yesterday",
+    "you",
+    "your",
+}
+_EPISODE_WEEKDAY_MAP = {
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+
+
+def _honcho_query_tokens(text: str) -> set[str]:
+    """Extract salient lowercase tokens for lightweight relevance matching."""
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]{3,}", (text or "").lower())
+        if token not in _HONCHO_CARD_STOPWORDS
+    }
+
+
+def _episode_recall_now() -> datetime:
+    """Return the timezone-aware wall clock used for temporal recall."""
+    from hermes_time import now as _hermes_now
+
+    return _hermes_now()
+
+
+def _recent_weekday_date(today, weekday: int, *, include_today: bool = True):
+    """Return the most recent local date matching the requested weekday."""
+    delta = (today.weekday() - int(weekday)) % 7
+    if delta == 0 and not include_today:
+        delta = 7
+    return today - timedelta(days=delta)
+
+
+def _should_probe_recent_episode_recall(user_message: str) -> bool:
+    """Detect turns that are asking for a concrete past episode."""
+    text = (user_message or "").strip().lower()
+    if not text:
+        return False
+    if any(phrase in text for phrase in _EPISODE_RECALL_EXCLUDE_PHRASES):
+        return False
+    if any(phrase in text for phrase in _EPISODE_RECALL_TRIGGER_PHRASES):
+        return True
+    if re.search(r"\b\d{1,2}\s+days?\s+ago\b", text):
+        return True
+    if "last week" in text or "this week" in text:
+        return True
+    if any(day_name in text for day_name in _EPISODE_WEEKDAY_MAP):
+        return text.endswith("?") or text.startswith("what ") or text.startswith("did ")
+    tokens = _honcho_query_tokens(text)
+    if not tokens or len(tokens) > 4:
+        return False
+    if tokens & _HONCHO_TASK_KEYWORDS:
+        return False
+    return bool(tokens & _EPISODE_MEMORY_HINTS)
+
+
+def _episode_temporal_focus(user_message: str, *, now: datetime | None = None) -> dict[str, Any]:
+    """Infer the target recency window for episode recall."""
+    ref_now = now or _episode_recall_now()
+    text = (user_message or "").lower()
+    today = ref_now.date()
+
+    days_ago_match = re.search(r"\b(\d{1,2})\s+days?\s+ago\b", text)
+    if days_ago_match:
+        delta_days = max(int(days_ago_match.group(1)), 1)
+        return {
+            "label": f"{delta_days} days ago",
+            "target_date": today - timedelta(days=delta_days),
+            "target_start_date": None,
+            "target_end_date": None,
+            "strict": True,
+            "max_age_days": max(delta_days + 1, 3),
+        }
+
+    if "yesterday" in text or "last night" in text:
+        return {
+            "label": "Yesterday",
+            "target_date": today - timedelta(days=1),
+            "target_start_date": None,
+            "target_end_date": None,
+            "strict": True,
+            "max_age_days": 2,
+        }
+    if any(
+        phrase in text
+        for phrase in ("earlier today", "today", "this morning", "this afternoon", "this evening", "tonight")
+    ):
+        return {
+            "label": "Today",
+            "target_date": today,
+            "target_start_date": None,
+            "target_end_date": None,
+            "strict": True,
+            "max_age_days": 1,
+        }
+    if "last week" in text:
+        start_date = today - timedelta(days=today.weekday() + 7)
+        end_date = start_date + timedelta(days=6)
+        return {
+            "label": "Last week",
+            "target_date": None,
+            "target_start_date": start_date,
+            "target_end_date": end_date,
+            "strict": False,
+            "max_age_days": 14,
+        }
+    if "this week" in text:
+        start_date = today - timedelta(days=today.weekday())
+        end_date = start_date + timedelta(days=6)
+        return {
+            "label": "This week",
+            "target_date": None,
+            "target_start_date": start_date,
+            "target_end_date": end_date,
+            "strict": False,
+            "max_age_days": 7,
+        }
+    for day_name, weekday in _EPISODE_WEEKDAY_MAP.items():
+        if f"last {day_name}" in text:
+            return {
+                "label": f"Last {day_name.title()}",
+                "target_date": _recent_weekday_date(today, weekday, include_today=False),
+                "target_start_date": None,
+                "target_end_date": None,
+                "strict": True,
+                "max_age_days": 14,
+            }
+    for day_name, weekday in _EPISODE_WEEKDAY_MAP.items():
+        if day_name in text:
+            return {
+                "label": day_name.title(),
+                "target_date": _recent_weekday_date(today, weekday, include_today=True),
+                "target_start_date": None,
+                "target_end_date": None,
+                "strict": True,
+                "max_age_days": 14,
+            }
+    if any(phrase in text for phrase in ("recently", "the other day", "earlier")):
+        return {
+            "label": "Recently",
+            "target_date": None,
+            "target_start_date": None,
+            "target_end_date": None,
+            "strict": False,
+            "max_age_days": 4,
+        }
+    return {
+        "label": "",
+        "target_date": None,
+        "target_start_date": None,
+        "target_end_date": None,
+        "strict": False,
+        "max_age_days": 7,
+    }
+
+
+def _build_episode_search_queries(user_message: str) -> list[str]:
+    """Build a couple of loose FTS queries for exact-scene recall."""
+    raw_text = re.sub(r"\s+", " ", (user_message or "").strip())
+    if not raw_text:
+        return []
+
+    keyword_tokens = [
+        token
+        for token in re.findall(r"[a-z0-9]{3,}", raw_text.lower())
+        if token not in _EPISODE_RECALL_STOPWORDS
+    ]
+    keyword_tokens = list(dict.fromkeys(keyword_tokens))[:6]
+
+    if keyword_tokens:
+        return [" OR ".join(keyword_tokens)]
+
+    raw_query = re.sub(r"[^\w\s-]", " ", raw_text).strip()
+    return [raw_query] if raw_query else []
+
+
+def _episode_combined_text(parts: list[str]) -> str:
+    """Normalize text parts into a single search/scoring string."""
+    return re.sub(r"\s+", " ", " ".join(part for part in parts if part)).strip()
+
+
+def _episode_match_datetime(timestamp: Any, *, now: datetime | None = None) -> datetime | None:
+    """Convert a stored message timestamp into the active local timezone."""
+    if timestamp is None:
+        return None
+
+    ref_now = now or _episode_recall_now()
+    tzinfo = ref_now.tzinfo
+    try:
+        if isinstance(timestamp, (int, float)):
+            return datetime.fromtimestamp(float(timestamp), tz=tzinfo)
+        if isinstance(timestamp, str):
+            stripped = timestamp.strip()
+            if stripped.replace(".", "", 1).isdigit():
+                return datetime.fromtimestamp(float(stripped), tz=tzinfo)
+            parsed = datetime.fromisoformat(stripped)
+            if parsed.tzinfo is None:
+                return parsed.replace(tzinfo=tzinfo)
+            return parsed.astimezone(tzinfo)
+    except Exception:
+        return None
+    return None
+
+
+def _episode_match_tokens(match: dict[str, Any]) -> set[str]:
+    """Collect recall tokens from a search hit and its nearby transcript context."""
+    parts = [str(match.get("snippet") or "")]
+    for item in match.get("context") or []:
+        if not isinstance(item, dict):
+            continue
+        parts.append(str(item.get("content") or ""))
+    return _honcho_query_tokens(" ".join(parts))
+
+
+def _episode_temporal_match_score(
+    match_dt: datetime | None,
+    focus: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> tuple[float, bool]:
+    """Score how well a timestamp matches the requested recall window."""
+    if match_dt is None:
+        return 0.0, False
+
+    ref_now = now or _episode_recall_now()
+    score = 0.0
+    matched = False
+    age_days = max((ref_now.date() - match_dt.date()).days, 0)
+    target_date = focus.get("target_date")
+    target_start_date = focus.get("target_start_date")
+    target_end_date = focus.get("target_end_date")
+
+    if target_date is not None:
+        delta_days = abs((match_dt.date() - target_date).days)
+        if delta_days == 0:
+            score += 220
+            matched = True
+        else:
+            score -= min(90 + (delta_days * 45), 260)
+    elif target_start_date is not None and target_end_date is not None:
+        if target_start_date <= match_dt.date() <= target_end_date:
+            score += 190
+            matched = True
+        else:
+            if match_dt.date() < target_start_date:
+                delta_days = (target_start_date - match_dt.date()).days
+            else:
+                delta_days = (match_dt.date() - target_end_date).days
+            score -= min(70 + (delta_days * 28), 220)
+    else:
+        score += max(0, 120 - (age_days * 14))
+        matched = age_days <= int(focus.get("max_age_days") or 7)
+
+    if target_date is None and target_start_date is None:
+        if age_days <= 1:
+            score += 30
+        elif age_days <= 3:
+            score += 15
+
+    return score, matched
+
+
+def _format_episode_heading(timestamp: Any, *, now: datetime | None = None) -> str:
+    """Render a compact relative timestamp label for episode recall blocks."""
+    match_dt = _episode_match_datetime(timestamp, now=now)
+    if match_dt is None:
+        return "[Recent]"
+
+    ref_now = now or _episode_recall_now()
+    day_delta = max((ref_now.date() - match_dt.date()).days, 0)
+    time_label = match_dt.strftime("%I:%M %p").lstrip("0")
+    if day_delta == 0:
+        return f"[Today at {time_label}]"
+    if day_delta == 1:
+        return f"[Yesterday at {time_label}]"
+    return f"[{match_dt.strftime('%b %d')} at {time_label}]"
+
+
+def _episode_scene_messages(messages: list[dict[str, Any]], *, max_messages: int = 4) -> list[dict[str, Any]]:
+    """Take the last few conversational turns as a candidate episodic scene."""
+    scene: list[dict[str, Any]] = []
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role not in {"user", "assistant"}:
+            continue
+        content = _truncate_honcho_text(str(msg.get("content") or "").strip(), 180)
+        if not content:
+            continue
+        scene.append({
+            "id": msg.get("id"),
+            "role": role,
+            "content": content,
+            "timestamp": msg.get("timestamp"),
+        })
+        if len(scene) >= max_messages:
+            break
+    scene.reverse()
+    return scene
+
+
+def _select_episode_capture_scene(
+    messages: list[dict[str, Any]],
+    user_message: str,
+    *,
+    max_messages: int = 4,
+    scan_last: int = 10,
+) -> list[dict[str, Any]]:
+    """Choose the strongest recent conversational scene for episodic capture."""
+    convo_messages = _episode_scene_messages(messages, max_messages=max(scan_last, max_messages))
+    if len(convo_messages) < 2:
+        return convo_messages
+
+    best_scene: list[dict[str, Any]] = []
+    best_score = float("-inf")
+    for end_idx in range(1, len(convo_messages)):
+        for size in range(2, max_messages + 1):
+            start_idx = end_idx - size + 1
+            if start_idx < 0:
+                continue
+            scene = convo_messages[start_idx:end_idx + 1]
+            score = float(_episode_scene_score(scene, user_message))
+            score -= max(0, len(scene) - 2) * 20
+            if end_idx == len(convo_messages) - 1:
+                score += 8
+            if any(str(item.get("role") or "").lower() == "assistant" for item in scene[-2:]):
+                score += 4
+            if score > best_score:
+                best_score = score
+                best_scene = scene
+
+    return best_scene or convo_messages[-max_messages:]
+
+
+def _episode_scene_text(scene: list[dict[str, Any]]) -> str:
+    """Flatten a scene into a searchable role-labeled string."""
+    return _episode_combined_text(
+        [f"{str(item.get('role') or '').lower()}: {str(item.get('content') or '')}" for item in scene]
+    )
+
+
+def _episode_scene_tags(scene: list[dict[str, Any]], user_message: str, *, max_tags: int = 5) -> list[str]:
+    """Extract a few stable cue words for an episodic scene."""
+    scene_tokens = _honcho_query_tokens(_episode_scene_text(scene))
+    message_tokens = _honcho_query_tokens(user_message)
+    preferred = [token for token in sorted(scene_tokens) if token in _EPISODE_MEMORY_HINTS]
+    fallback = [
+        token
+        for token in sorted(scene_tokens | message_tokens)
+        if token not in preferred and token not in _HONCHO_TASK_KEYWORDS
+    ]
+    return (preferred + fallback)[:max_tags]
+
+
+def _episode_scene_score(scene: list[dict[str, Any]], user_message: str) -> int:
+    """Estimate whether a scene is worth encoding as episodic memory."""
+    if len(scene) < 2:
+        return 0
+
+    scene_text = _episode_scene_text(scene)
+    scene_tokens = _honcho_query_tokens(scene_text)
+    turn_kind = _honcho_turn_kind(user_message)
+    roles = {str(item.get("role") or "").lower() for item in scene}
+
+    score = 0
+    if {"user", "assistant"} <= roles:
+        score += 28
+    score += min(len(scene_tokens & _EPISODE_MEMORY_HINTS) * 16, 80)
+    if turn_kind == "casual":
+        score += 24
+    if scene_tokens & _HONCHO_TASK_KEYWORDS:
+        score -= 70
+    if "http://" in scene_text or "https://" in scene_text or "`" in scene_text:
+        score -= 32
+    return score
+
+
+def _episode_scene_summary(scene: list[dict[str, Any]], user_message: str) -> str:
+    """Choose a short descriptive line for a stored episode."""
+    if not scene:
+        return ""
+
+    scene_tokens = _honcho_query_tokens(_episode_scene_text(scene))
+    preferred_tokens = scene_tokens & _EPISODE_MEMORY_HINTS
+    best_line = ""
+    best_score = float("-inf")
+    for item in scene:
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        content_tokens = _honcho_query_tokens(content)
+        score = float(len(content_tokens & preferred_tokens) * 10)
+        if str(item.get("role") or "").lower() == "assistant":
+            score += 6
+        score -= min(len(content) / 100.0, 4.0)
+        if score > best_score:
+            best_line = content
+            best_score = score
+
+    if not best_line:
+        best_line = str(scene[-1].get("content") or "").strip()
+    return _truncate_honcho_text(best_line, 160)
+
+
+def _episode_scene_excerpt(scene: list[dict[str, Any]], *, max_lines: int = 3, max_chars: int = 360) -> str:
+    """Render a compact multi-line excerpt for a stored episode."""
+    lines: list[str] = []
+    remaining = max_chars
+    for item in scene:
+        role = str(item.get("role") or "").lower()
+        content = str(item.get("content") or "").strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        label = "User" if role == "user" else "Assistant"
+        line = f"{label}: {_truncate_honcho_text(content, 150)}"
+        projected = len(line) + (1 if lines else 0)
+        if projected > remaining and lines:
+            break
+        lines.append(line)
+        remaining -= projected
+        if len(lines) >= max_lines:
+            break
+    return "\n".join(lines)
+
+
+def _episode_fingerprint(
+    *,
+    source: str,
+    user_id: str | None,
+    started_at: float,
+    excerpt: str,
+) -> str:
+    """Build a stable dedupe key for a stored episode."""
+    day_bucket = int(float(started_at) // 86_400)
+    payload = json.dumps(
+        {
+            "source": source,
+            "user_id": user_id or "",
+            "day": day_bucket,
+            "excerpt": re.sub(r"\s+", " ", excerpt.strip().lower()),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _select_recent_stored_episodes(
+    episodes: list[dict[str, Any]],
+    user_message: str,
+    *,
+    now: datetime | None = None,
+    max_items: int = 2,
+) -> list[dict[str, Any]]:
+    """Prefer recent stored episodes that best match the current cue."""
+    if not episodes:
+        return []
+
+    ref_now = now or _episode_recall_now()
+    focus = _episode_temporal_focus(user_message, now=ref_now)
+    query_tokens = _honcho_query_tokens(" ".join(_build_episode_search_queries(user_message)))
+    turn_kind = _honcho_turn_kind(user_message)
+
+    scored: list[tuple[float, datetime | None, int, dict[str, Any], bool]] = []
+    for idx, episode in enumerate(episodes):
+        text = _episode_combined_text(
+            [
+                str(episode.get("summary") or ""),
+                str(episode.get("excerpt") or ""),
+                " ".join(str(tag) for tag in (episode.get("tags") or [])),
+            ]
+        )
+        tokens = _honcho_query_tokens(text)
+        overlap = len(query_tokens & tokens) if query_tokens else 0
+        score = float(overlap * 50)
+        score += min(int(episode.get("salience") or 0), 120) * 0.6
+
+        if turn_kind == "casual":
+            if tokens & _HONCHO_TASK_KEYWORDS:
+                score -= 80
+            if tokens & _EPISODE_MEMORY_HINTS:
+                score += 16
+        elif tokens & _HONCHO_TASK_KEYWORDS:
+            score += 10
+
+        match_dt = _episode_match_datetime(episode.get("ended_at") or episode.get("started_at"), now=ref_now)
+        temporal_score, temporal_match = _episode_temporal_match_score(match_dt, focus, now=ref_now)
+        score += temporal_score
+        if overlap == 0:
+            score -= 20
+        scored.append((score, match_dt, idx, episode, temporal_match))
+
+    target_date = focus.get("target_date")
+    if target_date is not None:
+        exact = [item for item in scored if item[1] is not None and item[1].date() == target_date]
+        if exact:
+            scored = exact
+    else:
+        target_start_date = focus.get("target_start_date")
+        target_end_date = focus.get("target_end_date")
+        if target_start_date is not None and target_end_date is not None:
+            in_window = [
+                item
+                for item in scored
+                if item[1] is not None and target_start_date <= item[1].date() <= target_end_date
+            ]
+            if in_window:
+                scored = in_window
+    scored.sort(
+        key=lambda item: (
+            -item[0],
+            -(item[1].timestamp() if item[1] is not None else float("-inf")),
+            item[2],
+        )
+    )
+
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for score, _match_dt, _idx, episode, _temporal_match in scored:
+        if selected and score <= 0:
+            continue
+        key = str(episode.get("fingerprint") or "") or re.sub(
+            r"\s+",
+            " ",
+            _episode_combined_text([str(episode.get("summary") or ""), str(episode.get("excerpt") or "")]).lower(),
+        )
+        if not key or key in seen:
+            continue
+        selected.append(episode)
+        seen.add(key)
+        if len(selected) >= max_items:
+            break
+    return selected
+
+
+def _format_stored_episode_recall_section(
+    episodes: list[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    max_chars: int = 520,
+) -> str:
+    """Render a compact prompt block from stored episodic memories."""
+    if not episodes:
+        return ""
+
+    remaining = max_chars
+    blocks: list[str] = []
+    for episode in episodes:
+        heading = _format_episode_heading(episode.get("ended_at") or episode.get("started_at"), now=now)
+        summary = _truncate_honcho_text(str(episode.get("summary") or "").strip(), 170)
+        excerpt = _truncate_honcho_text(str(episode.get("excerpt") or "").strip(), 240)
+
+        block_lines = [f"{heading} [Stored episode]"]
+        if summary:
+            block_lines.append(f"Scene: {summary}")
+        if excerpt and excerpt != summary:
+            block_lines.append(excerpt)
+        block = "\n".join(block_lines)
+
+        projected_len = len(block) + (2 if blocks else 0)
+        if projected_len > remaining and blocks:
+            continue
+        blocks.append(block)
+        remaining -= projected_len
+        if remaining <= 0:
+            break
+
+    if not blocks:
+        return ""
+    return "## Recent episode recall\n" + "\n\n".join(blocks)
+
+
+def _select_recent_episode_matches(
+    matches: list[dict[str, Any]],
+    user_message: str,
+    *,
+    now: datetime | None = None,
+    max_items: int = 2,
+) -> list[dict[str, Any]]:
+    """Prefer recent exact-scene transcript matches over older semantic ones."""
+    if not matches:
+        return []
+
+    ref_now = now or _episode_recall_now()
+    focus = _episode_temporal_focus(user_message, now=ref_now)
+    query_tokens = _honcho_query_tokens(" ".join(_build_episode_search_queries(user_message)))
+    turn_kind = _honcho_turn_kind(user_message)
+
+    scored: list[tuple[float, datetime | None, int, dict[str, Any], bool]] = []
+    for idx, match in enumerate(matches):
+        match_dt = _episode_match_datetime(match.get("timestamp"), now=ref_now)
+        match_text = " ".join(
+            [str(match.get("snippet") or "")]
+            + [
+                str((item or {}).get("content") or "")
+                for item in match.get("context") or []
+                if isinstance(item, dict)
+            ]
+        )
+        match_tokens = _honcho_query_tokens(match_text)
+        overlap = len(query_tokens & match_tokens) if query_tokens else 0
+        task_token_hits = match_tokens & _HONCHO_TASK_KEYWORDS
+        casual_token_hits = match_tokens & _HONCHO_CASUAL_HINTS
+
+        score = float(overlap * 45)
+        if ">>>" in str(match.get("snippet") or ""):
+            score += 12
+
+        if turn_kind == "casual":
+            if task_token_hits:
+                score -= 96
+            if casual_token_hits:
+                score += 14
+        else:
+            if task_token_hits:
+                score += 12
+
+        age_days = max((ref_now.date() - match_dt.date()).days, 0) if match_dt is not None else None
+        temporal_score, temporal_match = _episode_temporal_match_score(match_dt, focus, now=ref_now)
+        score += temporal_score
+
+        if overlap == 0:
+            score -= 24
+        if age_days is not None and age_days > max(14, int(focus.get("max_age_days") or 7)):
+            score -= 45
+
+        scored.append((score, match_dt, idx, match, temporal_match))
+
+    target_date = focus.get("target_date")
+    if target_date is not None:
+        exact = [item for item in scored if item[1] is not None and item[1].date() == target_date]
+        if exact:
+            scored = exact
+        elif focus.get("strict"):
+            nearby = [
+                item
+                for item in scored
+                if item[1] is not None and abs((item[1].date() - target_date).days) <= 1
+            ]
+            if nearby:
+                scored = nearby
+    else:
+        target_start_date = focus.get("target_start_date")
+        target_end_date = focus.get("target_end_date")
+        if target_start_date is not None and target_end_date is not None:
+            in_window = [
+                item
+                for item in scored
+                if item[1] is not None and target_start_date <= item[1].date() <= target_end_date
+            ]
+            if in_window:
+                scored = in_window
+            elif focus.get("strict"):
+                nearby = [
+                    item
+                    for item in scored
+                    if item[1] is not None
+                    and (
+                        abs((item[1].date() - target_start_date).days) <= 1
+                        or abs((item[1].date() - target_end_date).days) <= 1
+                    )
+                ]
+                if nearby:
+                    scored = nearby
+        else:
+            recent = [
+                item
+                for item in scored
+                if item[1] is not None
+                and max((ref_now.date() - item[1].date()).days, 0) <= int(focus.get("max_age_days") or 7)
+            ]
+            if recent:
+                scored = recent
+
+    scored.sort(
+        key=lambda item: (
+            -item[0],
+            -(item[1].timestamp() if item[1] is not None else float("-inf")),
+            item[2],
+        )
+    )
+
+    selected: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for score, _match_dt, _idx, match, _temporal_match in scored:
+        if selected and score <= 0:
+            continue
+        context_key = " | ".join(
+            re.sub(r"\s+", " ", str((ctx or {}).get("content") or "")).strip()
+            for ctx in match.get("context") or []
+            if isinstance(ctx, dict)
+        )
+        scene_key = context_key or re.sub(r"\s+", " ", str(match.get("snippet") or "")).strip()
+        if not scene_key or scene_key in seen_keys:
+            continue
+        selected.append(match)
+        seen_keys.add(scene_key)
+        if len(selected) >= max_items:
+            break
+
+    if not selected and scored:
+        selected.append(scored[0][3])
+    return selected
+
+
+def _format_recent_episode_recall_section(
+    matches: list[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    max_chars: int = 520,
+) -> str:
+    """Render a tiny recent-scene recall block from transcript matches."""
+    if not matches:
+        return ""
+
+    ref_now = now or _episode_recall_now()
+    remaining = max_chars
+    blocks: list[str] = []
+
+    for match in matches:
+        match_dt = _episode_match_datetime(match.get("timestamp"), now=ref_now)
+        if match_dt is not None:
+            day_delta = max((ref_now.date() - match_dt.date()).days, 0)
+            time_label = match_dt.strftime("%I:%M %p").lstrip("0")
+            if day_delta == 0:
+                heading = f"[Today at {time_label}]"
+            elif day_delta == 1:
+                heading = f"[Yesterday at {time_label}]"
+            else:
+                heading = f"[{match_dt.strftime('%b %d')} at {time_label}]"
+        else:
+            heading = "[Recent]"
+
+        lines: list[str] = []
+        for item in match.get("context") or []:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip().lower()
+            if role not in {"user", "assistant"}:
+                continue
+            content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+            if not content:
+                continue
+            label = "User" if role == "user" else "Assistant"
+            lines.append(f"{label}: {_truncate_honcho_text(content, 140)}")
+            if len(lines) >= 3:
+                break
+
+        if not lines:
+            snippet = re.sub(r"\s+", " ", str(match.get("snippet") or "")).replace(">>>", "").replace("<<<", "").strip()
+            if snippet:
+                lines.append(_truncate_honcho_text(snippet, 220))
+
+        if not lines:
+            continue
+
+        block = f"{heading} [Transcript recall]\n" + "\n".join(lines)
+        projected_len = len(block) + (2 if blocks else 0)
+        if projected_len > remaining and blocks:
+            continue
+        blocks.append(block)
+        remaining -= projected_len
+        if remaining <= 0:
+            break
+
+    if not blocks:
+        return ""
+    return "## Recent episode recall\n" + "\n\n".join(blocks)
+
+
+def _format_episode_pattern_section(
+    episodes: list[dict[str, Any]],
+    user_message: str,
+    *,
+    now: datetime | None = None,
+    max_chars: int = 260,
+) -> str:
+    """Render a compact pattern synthesis from multiple related stored episodes."""
+    if len(episodes) < 2:
+        return ""
+
+    ref_now = now or _episode_recall_now()
+    query_tokens = _honcho_query_tokens(user_message)
+    tag_counts: Counter[str] = Counter()
+    distinct_days = set()
+    usable_count = 0
+
+    for episode in episodes:
+        match_dt = _episode_match_datetime(episode.get("ended_at") or episode.get("started_at"), now=ref_now)
+        if match_dt is not None:
+            distinct_days.add(match_dt.date())
+        tags = [str(tag).strip().lower() for tag in (episode.get("tags") or []) if str(tag).strip()]
+        if not tags:
+            tags = sorted(
+                _honcho_query_tokens(
+                    _episode_combined_text([
+                        str(episode.get("summary") or ""),
+                        str(episode.get("excerpt") or ""),
+                    ])
+                )
+            )[:4]
+        if query_tokens:
+            focused_tags = [tag for tag in tags if tag in query_tokens or tag in _EPISODE_MEMORY_HINTS]
+            tags = focused_tags or tags
+        for tag in tags[:4]:
+            tag_counts[tag] += 1
+        usable_count += 1
+
+    if usable_count < 2 or len(distinct_days) < 2:
+        return ""
+
+    repeated = [
+        tag
+        for tag, count in tag_counts.most_common()
+        if count >= 2 and tag not in _HONCHO_TASK_KEYWORDS
+    ]
+    if not repeated:
+        return ""
+
+    top_tags = repeated[:3]
+    if len(top_tags) == 1:
+        cue_text = top_tags[0]
+    elif len(top_tags) == 2:
+        cue_text = f"{top_tags[0]} and {top_tags[1]}"
+    else:
+        cue_text = f"{', '.join(top_tags[:-1])}, and {top_tags[-1]}"
+
+    summary = _truncate_honcho_text(
+        f"Pattern: {cue_text} moments keep recurring across {usable_count} recent scenes.",
+        max_chars - 48,
+    )
+    return (
+        "## Emerging pattern\n"
+        f"Source: episode-store synthesis across {usable_count} scenes.\n"
+        f"{summary}"
+    )
+
+
+def _honcho_turn_kind(user_message: str) -> str:
+    """Classify the turn as casual or task-oriented for card projection."""
+    text = (user_message or "").lower()
+    tokens = _honcho_query_tokens(text)
+    if any(token in _HONCHO_TASK_KEYWORDS for token in tokens):
+        return "task"
+    if "http://" in text or "https://" in text or "`" in text:
+        return "task"
+    if len(text) <= 220:
+        return "casual"
+    return "task"
+
+
+def _honcho_card_prefix(line: str) -> str:
+    """Return the normalized prefix before the first colon, if present."""
+    head, sep, _tail = line.partition(":")
+    if not sep:
+        return ""
+    prefix = head.strip()
+    if not prefix or len(prefix) > 32:
+        return ""
+    return prefix.upper()
+
+
+def _honcho_card_category(prefix: str) -> str:
+    if prefix in {"TRAIT"}:
+        return "trait"
+    if prefix in {"PREFERENCE"}:
+        return "preference"
+    if prefix in {"INSTRUCTION"}:
+        return "instruction"
+    if prefix in {
+        "NAME", "RELATIONSHIP", "LOCATION", "OCCUPATION",
+        "CURRENT FOCUS", "EDUCATION", "FAMILY", "PET", "ACADEMIC INTERESTS",
+    }:
+        return "identity"
+    return "other"
+
+
+def _project_honcho_card(
+    card: str,
+    user_message: str,
+    *,
+    max_lines: int,
+    max_chars: int,
+    keep_identity_anchor: bool = True,
+) -> str:
+    """Project a large Honcho card down to a compact, turn-relevant slice."""
+    lines = [line.strip() for line in (card or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+
+    turn_kind = _honcho_turn_kind(user_message)
+    query_tokens = _honcho_query_tokens(user_message)
+    casual_bias = turn_kind == "casual" and keep_identity_anchor
+    category_limits = dict(_HONCHO_CARD_CATEGORY_LIMITS)
+    if casual_bias:
+        category_limits["identity"] = 2
+        category_limits["instruction"] = 1
+        category_limits["other"] = 0
+
+    scored: list[tuple[float, int, str, str]] = []
+    for idx, line in enumerate(lines):
+        prefix = _honcho_card_prefix(line)
+        category = _honcho_card_category(prefix)
+        line_tokens = _honcho_query_tokens(line)
+        overlap = len(query_tokens & line_tokens)
+        score = float(_HONCHO_CARD_BASE_WEIGHTS.get(prefix, 26))
+        score += min(overlap * 15, 60)
+
+        if not keep_identity_anchor and query_tokens:
+            if overlap > 0:
+                score += 35 + min(overlap * 20, 80)
+            else:
+                score -= 28
+
+        if casual_bias:
+            if prefix in {"RELATIONSHIP", "PREFERENCE", "INSTRUCTION"}:
+                score += 14
+            if any(hint in line.lower() for hint in _HONCHO_CASUAL_HINTS):
+                score += 18
+            if prefix in {"OCCUPATION", "EDUCATION", "CURRENT FOCUS", "INTERESTS", "ACADEMIC INTERESTS"}:
+                score -= 26
+        else:
+            if prefix in {"OCCUPATION", "CURRENT FOCUS", "ACADEMIC INTERESTS", "INTERESTS"}:
+                score += 18
+            if any(token in line.lower() for token in _HONCHO_TASK_KEYWORDS):
+                score += 14
+            if prefix in {"RELATIONSHIP", "PET", "FAMILY"}:
+                score -= 14
+
+        score -= min(len(line) / 120.0, 10.0)
+        scored.append((score, idx, category, line))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+
+    selected: list[tuple[int, str]] = []
+    category_counts: dict[str, int] = {key: 0 for key in _HONCHO_CARD_CATEGORY_LIMITS}
+    remaining_chars = max_chars
+
+    def _try_add(item: tuple[float, int, str, str]) -> bool:
+        nonlocal remaining_chars
+        _score, idx, category, line = item
+        if len(selected) >= max_lines:
+            return False
+        if category_counts.get(category, 0) >= category_limits.get(category, 1):
+            return False
+        projected_len = len(line) + (1 if selected else 0)
+        if projected_len > remaining_chars:
+            return False
+        selected.append((idx, line))
+        category_counts[category] = category_counts.get(category, 0) + 1
+        remaining_chars -= projected_len
+        return True
+
+    # Keep at least one stable identity anchor when available.
+    if keep_identity_anchor:
+        for item in scored:
+            if item[2] == "identity":
+                _try_add(item)
+                break
+
+    if casual_bias and keep_identity_anchor:
+        for preferred_category in ("preference", "instruction", "trait"):
+            for item in scored:
+                if item[2] != preferred_category:
+                    continue
+                if (item[1], item[3]) in selected:
+                    continue
+                _try_add(item)
+                break
+
+    for item in scored:
+        if (item[1], item[3]) in selected:
+            continue
+        _try_add(item)
+
+    if not selected:
+        return _truncate_honcho_text("\n".join(lines), max_chars)
+
+    selected.sort(key=lambda item: item[0])
+    return "\n".join(line for _, line in selected)
+
+
+def _build_honcho_memory_section(
+    title: str,
+    card: str,
+    representation: str,
+    *,
+    max_representation_chars: int,
+    user_message: str = "",
+    max_card_lines: int = 8,
+    max_card_chars: int = 1200,
+    keep_identity_anchor: bool = True,
+    prefer_representation: bool = False,
+    max_representation_lines: int = 4,
+) -> str:
+    """Prefer compact peer-card context, then fall back to a trimmed summary."""
+    if prefer_representation:
+        rep_text = _project_honcho_representation(
+            representation,
+            user_message,
+            max_lines=max_representation_lines,
+            max_chars=max_representation_chars,
+        )
+        if rep_text:
+            return f"## {title}\n{rep_text}"
+
+    card_text = _project_honcho_card(
+        card,
+        user_message,
+        max_lines=max_card_lines,
+        max_chars=max_card_chars,
+        keep_identity_anchor=keep_identity_anchor,
+    )
+    if card_text:
+        return f"## {title}\n{card_text}"
+
+    rep_text = _truncate_honcho_text(representation, max_representation_chars)
+    if rep_text:
+        return f"## {title}\n{rep_text}"
+    return ""
+
+
+def _inject_turn_time_context(content, time_note: str):
+    """Append per-turn time grounding to the current user message only."""
+    if not time_note:
+        return content
+
+    note = (
+        "[System note: Time context for this turn only. Use it for temporal "
+        "grounding, but if exact current time matters for an action, verify with a tool.]\n\n"
+        f"{time_note}"
+    )
+
+    if isinstance(content, list):
+        return list(content) + [{"type": "text", "text": note}]
+
+    text = "" if content is None else str(content)
+    if not text.strip():
+        return note
+    return f"{text}\n\n{note}"
+
+
+class _SafeWriter:
+    """Transparent stdio wrapper that catches OSError/ValueError from broken pipes.
+
+    When hermes-agent runs as a systemd service, Docker container, or headless
+    daemon, the stdout/stderr pipe can become unavailable (idle timeout, buffer
+    exhaustion, socket reset). Any print() call then raises
+    ``OSError: [Errno 5] Input/output error``, which can crash agent setup or
+    run_conversation() — especially via double-fault when an except handler
+    also tries to print.
+
+    Additionally, when subagents run in ThreadPoolExecutor threads, the shared
+    stdout handle can close between thread teardown and cleanup, raising
+    ``ValueError: I/O operation on closed file`` instead of OSError.
+
+    This wrapper delegates all writes to the underlying stream and silently
+    catches both OSError and ValueError. It is transparent when the wrapped
+    stream is healthy.
+    """
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner):
+        object.__setattr__(self, "_inner", inner)
+
+    def write(self, data):
+        try:
+            return self._inner.write(data)
+        except (OSError, ValueError):
+            return len(data) if isinstance(data, str) else 0
+
+    def flush(self):
+        try:
+            self._inner.flush()
+        except (OSError, ValueError):
+            pass
+
+    def fileno(self):
+        return self._inner.fileno()
+
+    def isatty(self):
+        try:
+            return self._inner.isatty()
+        except (OSError, ValueError):
+            return False
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _install_safe_stdio() -> None:
+    """Wrap stdout/stderr so best-effort console output cannot crash the agent."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and not isinstance(stream, _SafeWriter):
+            setattr(sys, stream_name, _SafeWriter(stream))
+
+
 class AIAgent:
     """
     AI Agent with tool calling capabilities.
@@ -470,8 +1765,11 @@ class AIAgent:
         """
         _install_safe_stdio()
 
+        from hermes_time import now as _hermes_now
+
         self.model = model
         self.max_iterations = max_iterations
+        self._session_started_at = _hermes_now()
         # Shared iteration budget — parent creates, children inherit.
         # Consumed by every LLM turn across parent + all subagents.
         self.iteration_budget = iteration_budget or IterationBudget(max_iterations)
@@ -579,6 +1877,18 @@ class AIAgent:
         is_native_anthropic = self.api_mode == "anthropic_messages"
         self._use_prompt_caching = (is_openrouter and is_claude) or is_native_anthropic
         self._cache_ttl = "5m"  # Default 5-minute TTL (1.25x write cost)
+
+        # Local Responses backends like LM Studio can preserve conversation
+        # state server-side via previous_response_id. Track that state
+        # separately from the stateless OpenAI/Copilot Responses flows.
+        self._responses_previous_response_id = None
+        self._responses_stateful_instructions = None
+        self._responses_stateful_history_items = None
+        self._responses_stateful_raw_messages = None
+        self._responses_last_built_instructions = None
+        self._responses_last_built_full_input_items = None
+        self._responses_last_built_raw_messages = None
+        self._responses_current_raw_messages = None
         
         # Iteration budget pressure: warn the LLM as it approaches max_iterations.
         # Warnings are injected into the last tool result JSON (not as separate
@@ -1129,6 +2439,7 @@ class AIAgent:
         self.session_estimated_cost_usd = 0.0
         self.session_cost_status = "unknown"
         self.session_cost_source = "none"
+        self._reset_stateful_responses_chain()
         
         # Turn counter (added after reset_session_state was first written — #2635)
         self._user_turn_count = 0
@@ -1143,6 +2454,63 @@ class AIAgent:
             self.context_compressor._context_probe_persistable = False
             # Iterative summary from previous session must not bleed into new one (#2635)
             self.context_compressor._previous_summary = None
+
+    def _uses_stateful_local_responses(self) -> bool:
+        """True when a local/custom Responses backend should use previous_response_id."""
+        if self.api_mode != "codex_responses":
+            return False
+        if self.provider in {"openai-codex", "copilot", "copilot-acp"}:
+            return False
+        try:
+            from agent.model_metadata import is_local_endpoint
+
+            return is_local_endpoint(self.base_url)
+        except Exception:
+            return False
+
+    def _reset_stateful_responses_chain(self) -> None:
+        self._responses_previous_response_id = None
+        self._responses_stateful_instructions = None
+        self._responses_stateful_history_items = None
+        self._responses_stateful_raw_messages = None
+        self._responses_last_built_instructions = None
+        self._responses_last_built_full_input_items = None
+        self._responses_last_built_raw_messages = None
+        self._responses_current_raw_messages = None
+
+    def _commit_stateful_responses_turn(self, response: Any, assistant_msg: Optional[Dict[str, Any]]) -> None:
+        """Advance the local Responses chain after a successful response."""
+        if not self._uses_stateful_local_responses():
+            return
+
+        response_id = getattr(response, "id", None)
+        if not isinstance(response_id, str) or not response_id.strip():
+            self._reset_stateful_responses_chain()
+            return
+
+        full_input_items = self._responses_last_built_full_input_items
+        instructions = self._responses_last_built_instructions
+        raw_messages = self._responses_last_built_raw_messages
+        if (
+            not isinstance(full_input_items, list)
+            or not isinstance(instructions, str)
+            or not isinstance(raw_messages, list)
+        ):
+            self._reset_stateful_responses_chain()
+            return
+
+        committed_items = copy.deepcopy(full_input_items)
+        committed_raw_messages = copy.deepcopy(raw_messages)
+        if isinstance(assistant_msg, dict):
+            committed_items.extend(
+                self._chat_messages_to_responses_input([copy.deepcopy(assistant_msg)])
+            )
+            committed_raw_messages.append(copy.deepcopy(assistant_msg))
+
+        self._responses_previous_response_id = response_id.strip()
+        self._responses_stateful_instructions = instructions
+        self._responses_stateful_history_items = committed_items
+        self._responses_stateful_raw_messages = committed_raw_messages
     
     def _safe_print(self, *args, **kwargs):
         """Print that silently handles broken pipes / closed stdout.
@@ -2302,20 +3670,67 @@ class AIAgent:
         try:
             parts = []
 
+            recent_episode = self._recent_episode_recall(user_message)
+            if recent_episode:
+                parts.append(recent_episode)
+
             ctx = self._honcho.pop_context_result(self._honcho_session_key)
+            if not ctx:
+                ctx = self._honcho.get_prefetch_context(self._honcho_session_key)
+
+            query_ctx = self._honcho.get_query_context(
+                self._honcho_session_key,
+                user_message,
+            )
+            if query_ctx:
+                relevant_section = _build_honcho_memory_section(
+                    "Relevant Honcho gist",
+                    query_ctx.get("card", ""),
+                    query_ctx.get("representation", ""),
+                    max_representation_chars=520,
+                    user_message=user_message,
+                    max_card_lines=2,
+                    max_card_chars=280,
+                    keep_identity_anchor=False,
+                    prefer_representation=True,
+                    max_representation_lines=3,
+                )
+                if relevant_section:
+                    parts.append(relevant_section)
+
             if ctx:
-                rep = ctx.get("representation", "")
-                card = ctx.get("card", "")
-                if rep:
-                    parts.append(f"## User representation\n{rep}")
-                if card:
-                    parts.append(card)
-                ai_rep = ctx.get("ai_representation", "")
-                ai_card = ctx.get("ai_card", "")
-                if ai_rep:
-                    parts.append(f"## AI peer representation\n{ai_rep}")
-                if ai_card:
-                    parts.append(ai_card)
+                user_section = _build_honcho_memory_section(
+                    "User profile",
+                    ctx.get("card", ""),
+                    ctx.get("representation", ""),
+                    max_representation_chars=1600,
+                    user_message=user_message,
+                    max_card_lines=8,
+                    max_card_chars=1100,
+                )
+                if user_section:
+                    parts.append(user_section)
+
+                include_ai_context = (
+                    self._honcho_config.include_ai_context
+                    if self._honcho_config is not None
+                    else True
+                )
+                if include_ai_context:
+                    ai_name = ""
+                    if self._honcho_config is not None:
+                        ai_name = str(getattr(self._honcho_config, "ai_peer", "") or "").strip()
+                    ai_title = f"{ai_name or 'Assistant'} self-profile"
+                    ai_section = _build_honcho_memory_section(
+                        ai_title,
+                        ctx.get("ai_card", ""),
+                        ctx.get("ai_representation", ""),
+                        max_representation_chars=900,
+                        max_card_lines=5,
+                        max_card_chars=700,
+                    )
+                    if ai_section:
+                        parts.append(ai_section)
 
             dialectic = self._honcho.pop_dialectic_result(self._honcho_session_key)
             if dialectic:
@@ -2333,6 +3748,283 @@ class AIAgent:
         except Exception as e:
             logger.debug("Honcho prefetch failed (non-fatal): %s", e)
             return ""
+
+    def _prune_episode_store(self, *, source: str, user_id: str | None) -> None:
+        """Apply light automatic decay to weak, stale one-off episodes."""
+        if not self._session_db or not source:
+            return
+        try:
+            self._session_db.prune_stale_episodes(
+                source_filter=[source],
+                user_id_filter=user_id,
+            )
+        except Exception as exc:
+            logger.debug("Episode pruning failed (non-fatal): %s", exc)
+
+    def _backfill_episode_from_match(
+        self,
+        match: dict[str, Any],
+        *,
+        source: str,
+        user_id: str | None,
+        user_message: str,
+    ) -> None:
+        """Persist a transcript-derived episode when recall succeeds before storage exists."""
+        if not self._session_db or not isinstance(match, dict):
+            return
+
+        context = []
+        for item in match.get("context") or []:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip().lower()
+            content = str(item.get("content") or "").strip()
+            if role not in {"user", "assistant"} or not content:
+                continue
+            context.append(
+                {
+                    "role": role,
+                    "content": _truncate_honcho_text(content, 180),
+                    "timestamp": match.get("timestamp"),
+                }
+            )
+        if not context:
+            role = str(match.get("role") or "").strip().lower() or "user"
+            snippet = re.sub(r"\s+", " ", str(match.get("snippet") or "")).replace(">>>", "").replace("<<<", "").strip()
+            if snippet:
+                context = [{"role": role, "content": _truncate_honcho_text(snippet, 180), "timestamp": match.get("timestamp")}]
+
+        if len(context) < 1:
+            return
+
+        summary = _episode_scene_summary(context, user_message)
+        excerpt = _episode_scene_excerpt(context)
+        if not summary or not excerpt:
+            return
+
+        tags = _episode_scene_tags(context, user_message)
+        started_at = float(match.get("timestamp") or time.time())
+        ended_at = started_at
+        fingerprint = _episode_fingerprint(
+            source=source,
+            user_id=user_id,
+            started_at=started_at,
+            excerpt=excerpt,
+        )
+        try:
+            self._session_db.add_episode(
+                fingerprint=fingerprint,
+                session_id=match.get("session_id"),
+                source=source,
+                user_id=user_id,
+                summary=summary,
+                excerpt=excerpt,
+                search_text=_episode_combined_text([summary, excerpt, " ".join(tags)]),
+                kind="event",
+                source_kind="transcript_backfill",
+                tags=tags,
+                source_message_ids=[match["id"]] if match.get("id") is not None else None,
+                salience=72,
+                started_at=started_at,
+                ended_at=ended_at,
+            )
+        except Exception as exc:
+            logger.debug("Episode transcript backfill failed (non-fatal): %s", exc)
+
+    def _recent_episode_recall(self, user_message: str) -> str:
+        """Fetch a tiny, time-biased exact-scene recall from local transcripts."""
+        if not self._session_db or not _should_probe_recent_episode_recall(user_message):
+            return ""
+
+        source_filter: list[str] | None = None
+        user_id_filter: str | None = None
+        if self.session_id:
+            try:
+                session_row = self._session_db.get_session(self.session_id)
+            except Exception:
+                session_row = None
+            if isinstance(session_row, dict):
+                source_value = str(session_row.get("source") or "").strip()
+                if source_value:
+                    source_filter = [source_value]
+                user_id_value = session_row.get("user_id")
+                if user_id_value is not None and str(user_id_value).strip():
+                    user_id_filter = str(user_id_value).strip()
+        if source_filter is None and self.platform:
+            source_filter = [self.platform]
+
+        query_variants = _build_episode_search_queries(user_message)
+        if not query_variants:
+            return ""
+
+        stored_episodes: dict[Any, dict[str, Any]] = {}
+        for query in query_variants[:2]:
+            try:
+                results = self._session_db.search_episodes(
+                    query=query,
+                    source_filter=source_filter,
+                    user_id_filter=user_id_filter,
+                    limit=8,
+                    offset=0,
+                )
+            except Exception as exc:
+                logger.debug("Episode store search failed (non-fatal): %s", exc)
+                results = []
+            if not isinstance(results, list):
+                try:
+                    results = list(results or [])
+                except TypeError:
+                    results = []
+            for episode in results or []:
+                key = episode.get("id")
+                if key is None:
+                    key = (
+                        episode.get("session_id"),
+                        episode.get("started_at"),
+                        episode.get("summary"),
+                    )
+                stored_episodes.setdefault(key, episode)
+
+        selected_episodes = _select_recent_stored_episodes(
+            list(stored_episodes.values()),
+            user_message,
+        )
+        if selected_episodes:
+            for episode in selected_episodes:
+                episode_id = episode.get("id")
+                if episode_id is None:
+                    continue
+                try:
+                    self._session_db.mark_episode_recalled(int(episode_id))
+                except Exception as exc:
+                    logger.debug("Episode recall marking failed (non-fatal): %s", exc)
+            pattern_section = _format_episode_pattern_section(list(stored_episodes.values()), user_message)
+            parts = [_format_stored_episode_recall_section(selected_episodes)]
+            if pattern_section:
+                parts.append(pattern_section)
+            return "\n\n".join(part for part in parts if part)
+
+        merged: dict[Any, dict[str, Any]] = {}
+        for query in query_variants[:2]:
+            try:
+                results = self._session_db.search_messages(
+                    query=query,
+                    source_filter=source_filter,
+                    user_id_filter=user_id_filter,
+                    role_filter=["user", "assistant"],
+                    limit=12,
+                    offset=0,
+                )
+            except Exception as exc:
+                logger.debug("Recent episode recall search failed (non-fatal): %s", exc)
+                return ""
+            if not isinstance(results, list):
+                try:
+                    results = list(results or [])
+                except TypeError:
+                    results = []
+            for match in results or []:
+                key = match.get("id")
+                if key is None:
+                    key = (
+                        match.get("session_id"),
+                        match.get("timestamp"),
+                        match.get("snippet"),
+                    )
+                merged.setdefault(key, match)
+
+        selected = _select_recent_episode_matches(
+            list(merged.values()),
+            user_message,
+        )
+        if not selected:
+            return ""
+        for match in selected:
+            self._backfill_episode_from_match(
+                match,
+                source=(source_filter or [self.platform or ""])[0],
+                user_id=user_id_filter,
+                user_message=user_message,
+            )
+        self._prune_episode_store(
+            source=(source_filter or [self.platform or ""])[0],
+            user_id=user_id_filter,
+        )
+        return _format_recent_episode_recall_section(selected)
+
+    def _capture_episode_memory(self, user_message: str, final_response: str) -> None:
+        """Persist a compact episodic memory for salient conversational scenes."""
+        if not self._session_db or not final_response:
+            return
+
+        try:
+            session_row = self._session_db.get_session(self.session_id) if self.session_id else None
+        except Exception:
+            session_row = None
+
+        source = str((session_row or {}).get("source") or self.platform or "").strip()
+        if not source:
+            return
+
+        user_id = (session_row or {}).get("user_id")
+        if user_id is not None:
+            user_id = str(user_id).strip() or None
+
+        try:
+            session_messages = self._session_db.get_messages(self.session_id)
+        except Exception as exc:
+            logger.debug("Episode capture skipped; failed to load session messages: %s", exc)
+            return
+
+        scene = _select_episode_capture_scene(session_messages, user_message, max_messages=4, scan_last=10)
+        if len(scene) < 2:
+            return
+
+        score = _episode_scene_score(scene, user_message)
+        if score < 60:
+            return
+
+        excerpt = _episode_scene_excerpt(scene)
+        summary = _episode_scene_summary(scene, user_message)
+        if not excerpt or not summary:
+            return
+
+        tags = _episode_scene_tags(scene, user_message)
+        started_at = float(scene[0].get("timestamp") or time.time())
+        ended_at = float(scene[-1].get("timestamp") or started_at)
+        search_text = _episode_combined_text([
+            summary,
+            excerpt,
+            " ".join(tags),
+        ])
+        fingerprint = _episode_fingerprint(
+            source=source,
+            user_id=user_id,
+            started_at=started_at,
+            excerpt=excerpt,
+        )
+        source_message_ids = [int(msg["id"]) for msg in scene if msg.get("id") is not None]
+
+        try:
+            self._session_db.add_episode(
+                fingerprint=fingerprint,
+                session_id=self.session_id,
+                source=source,
+                user_id=user_id,
+                summary=summary,
+                excerpt=excerpt,
+                search_text=search_text,
+                kind="event",
+                source_kind="turn_capture",
+                tags=tags,
+                source_message_ids=source_message_ids,
+                salience=min(int(score), 100),
+                started_at=started_at,
+                ended_at=ended_at,
+            )
+            self._prune_episode_store(source=source, user_id=user_id)
+        except Exception as exc:
+            logger.debug("Episode capture failed (non-fatal): %s", exc)
 
     def _honcho_save_user_observation(self, content: str) -> str:
         """Route a memory tool target=user add to Honcho.
@@ -3019,20 +4711,21 @@ class AIAgent:
                 )
 
         store = api_kwargs.get("store", False)
-        if store is not False:
-            raise ValueError("Codex Responses contract requires 'store' to be false.")
+        if not isinstance(store, bool):
+            raise ValueError("Codex Responses 'store' must be a boolean.")
 
         allowed_keys = {
             "model", "instructions", "input", "tools", "store",
             "reasoning", "include", "max_output_tokens", "temperature",
             "tool_choice", "parallel_tool_calls", "prompt_cache_key",
+            "previous_response_id",
         }
         normalized: Dict[str, Any] = {
             "model": model,
             "instructions": instructions,
             "input": normalized_input,
             "tools": normalized_tools,
-            "store": False,
+            "store": store,
         }
 
         # Pass through reasoning config
@@ -3056,6 +4749,12 @@ class AIAgent:
             val = api_kwargs.get(passthrough_key)
             if val is not None:
                 normalized[passthrough_key] = val
+
+        previous_response_id = api_kwargs.get("previous_response_id")
+        if previous_response_id is not None:
+            if not isinstance(previous_response_id, str) or not previous_response_id.strip():
+                raise ValueError("Codex Responses previous_response_id must be a non-empty string.")
+            normalized["previous_response_id"] = previous_response_id.strip()
 
         if allow_stream:
             stream = api_kwargs.get("stream")
@@ -4076,28 +5775,45 @@ class AIAgent:
         try:
             from agent.auxiliary_client import resolve_provider_client
             fb_client, _ = resolve_provider_client(
-                fb_provider, model=fb_model, raw_codex=True)
+                fb_provider, model=fb_model, raw_codex=True,
+                explicit_base_url=fb.get("base_url"),
+                explicit_api_key=fb.get("api_key"))
             if fb_client is None:
                 logging.warning(
                     "Fallback to %s failed: provider not configured",
                     fb_provider)
                 return False
 
-            # Determine api_mode from provider / base URL
-            fb_api_mode = "chat_completions"
+            # Respect an explicit fallback api_mode when configured. This is
+            # required for OpenAI-compatible local servers (for example LM
+            # Studio's /v1/responses path) where the best mode cannot be
+            # inferred from provider/base_url alone.
+            valid_api_modes = {
+                "chat_completions",
+                "codex_responses",
+                "anthropic_messages",
+            }
+            configured_api_mode = str(fb.get("api_mode") or "").strip().lower()
+            fb_api_mode = (
+                configured_api_mode
+                if configured_api_mode in valid_api_modes
+                else "chat_completions"
+            )
             fb_base_url = str(fb_client.base_url)
-            if fb_provider == "openai-codex":
-                fb_api_mode = "codex_responses"
-            elif fb_provider == "anthropic" or fb_base_url.rstrip("/").lower().endswith("/anthropic"):
-                fb_api_mode = "anthropic_messages"
-            elif self._is_direct_openai_url(fb_base_url):
-                fb_api_mode = "codex_responses"
+            if fb_api_mode == "chat_completions":
+                if fb_provider == "openai-codex":
+                    fb_api_mode = "codex_responses"
+                elif fb_provider == "anthropic" or fb_base_url.rstrip("/").lower().endswith("/anthropic"):
+                    fb_api_mode = "anthropic_messages"
+                elif self._is_direct_openai_url(fb_base_url):
+                    fb_api_mode = "codex_responses"
 
             old_model = self.model
             self.model = fb_model
             self.provider = fb_provider
             self.base_url = fb_base_url
             self.api_mode = fb_api_mode
+            self._reset_stateful_responses_chain()
             self._fallback_activated = True
 
             if fb_api_mode == "anthropic_messages":
@@ -4113,10 +5829,10 @@ class AIAgent:
                 self._client_kwargs = {}
             else:
                 # Swap OpenAI client and config in-place
-                self.api_key = fb_client.api_key
+                self.api_key = fb_client.api_key or ""
                 self.client = fb_client
                 self._client_kwargs = {
-                    "api_key": fb_client.api_key,
+                    "api_key": self.api_key,
                     "base_url": fb_base_url,
                 }
 
@@ -4329,17 +6045,19 @@ class AIAgent:
                 elif self.reasoning_config.get("effort"):
                     reasoning_effort = self.reasoning_config["effort"]
 
+            stateful_local_responses = self._uses_stateful_local_responses()
+            full_input_items = self._chat_messages_to_responses_input(payload_messages)
             kwargs = {
                 "model": self.model,
                 "instructions": instructions,
-                "input": self._chat_messages_to_responses_input(payload_messages),
+                "input": full_input_items,
                 "tools": self._responses_tools(),
                 "tool_choice": "auto",
                 "parallel_tool_calls": True,
-                "store": False,
+                "store": True if stateful_local_responses else False,
             }
 
-            if not is_github_responses:
+            if not is_github_responses and not stateful_local_responses:
                 kwargs["prompt_cache_key"] = self.session_id
 
             if reasoning_enabled:
@@ -4352,12 +6070,48 @@ class AIAgent:
                         kwargs["reasoning"] = github_reasoning
                 else:
                     kwargs["reasoning"] = {"effort": reasoning_effort, "summary": "auto"}
-                    kwargs["include"] = ["reasoning.encrypted_content"]
-            elif not is_github_responses:
+                    if not stateful_local_responses:
+                        kwargs["include"] = ["reasoning.encrypted_content"]
+            elif not is_github_responses and not stateful_local_responses:
                 kwargs["include"] = []
 
             if self.max_tokens is not None:
                 kwargs["max_output_tokens"] = self.max_tokens
+
+            if stateful_local_responses:
+                self._responses_last_built_instructions = instructions
+                self._responses_last_built_full_input_items = copy.deepcopy(full_input_items)
+                current_raw_messages = getattr(self, "_responses_current_raw_messages", None)
+                self._responses_last_built_raw_messages = (
+                    copy.deepcopy(current_raw_messages)
+                    if isinstance(current_raw_messages, list)
+                    else None
+                )
+
+                previous_response_id = self._responses_previous_response_id
+                prior_items = self._responses_stateful_history_items
+                prior_raw_messages = self._responses_stateful_raw_messages
+                prior_instructions = self._responses_stateful_instructions
+                current_raw_messages = self._responses_last_built_raw_messages
+                if (
+                    isinstance(previous_response_id, str)
+                    and previous_response_id.strip()
+                    and isinstance(prior_items, list)
+                    and isinstance(prior_raw_messages, list)
+                    and isinstance(current_raw_messages, list)
+                    and prior_instructions == instructions
+                    and len(full_input_items) >= len(prior_items)
+                    and len(current_raw_messages) >= len(prior_raw_messages)
+                    and current_raw_messages[:len(prior_raw_messages)] == prior_raw_messages
+                ):
+                    delta_items = full_input_items[len(prior_items):]
+                    if delta_items:
+                        kwargs["input"] = copy.deepcopy(delta_items)
+                        kwargs["previous_response_id"] = previous_response_id.strip()
+            else:
+                self._responses_last_built_instructions = None
+                self._responses_last_built_full_input_items = None
+                self._responses_last_built_raw_messages = None
 
             return kwargs
 
@@ -4849,6 +6603,7 @@ class AIAgent:
         self._invalidate_system_prompt()
         new_system_prompt = self._build_system_prompt(system_message)
         self._cached_system_prompt = new_system_prompt
+        self._reset_stateful_responses_chain()
 
         if self._session_db:
             try:
@@ -5933,12 +7688,31 @@ class AIAgent:
             # However, providers like Moonshot AI require a separate 'reasoning_content' field
             # on assistant messages with tool_calls. We handle both cases here.
             api_messages = []
+            _turn_now = None
+            _time_note = ""
             for idx, msg in enumerate(messages):
                 api_msg = msg.copy()
 
-                if idx == current_turn_user_idx and msg.get("role") == "user" and self._honcho_turn_context:
-                    api_msg["content"] = _inject_honcho_turn_context(
-                        api_msg.get("content", ""), self._honcho_turn_context
+                if idx == current_turn_user_idx and msg.get("role") == "user":
+                    if self._honcho_turn_context:
+                        api_msg["content"] = _inject_honcho_turn_context(
+                            api_msg.get("content", ""), self._honcho_turn_context
+                        )
+
+                    if _turn_now is None:
+                        from hermes_time import get_timezone_name as _get_hermes_timezone_name
+                        from hermes_time import now as _hermes_now
+
+                        _turn_now = _hermes_now()
+                        _elapsed = _format_duration(_turn_now - self._session_started_at)
+                        _tz_name = _get_hermes_timezone_name() or (_turn_now.tzname() or "local")
+                        _time_note = (
+                            f"Current local time: {_turn_now.strftime('%a %b %d %Y %I:%M %p')} {_tz_name}\n"
+                            f"Session elapsed: {_elapsed}"
+                        )
+
+                    api_msg["content"] = _inject_turn_time_context(
+                        api_msg.get("content", ""), _time_note
                     )
 
                 # For ALL assistant messages, pass reasoning back to the API
@@ -5983,23 +7757,34 @@ class AIAgent:
                 for idx, pfm in enumerate(self.prefill_messages):
                     api_messages.insert(sys_offset + idx, pfm.copy())
 
-            # Apply Anthropic prompt caching for Claude models via OpenRouter.
-            # Auto-detected: if model name contains "claude" and base_url is OpenRouter,
-            # inject cache_control breakpoints (system + last 3 messages) to reduce
-            # input token costs by ~75% on multi-turn conversations.
-            if self._use_prompt_caching:
-                api_messages = apply_anthropic_cache_control(api_messages, cache_ttl=self._cache_ttl, native_anthropic=(self.api_mode == 'anthropic_messages'))
-
             # Safety net: strip orphaned tool results / add stubs for missing
             # results before sending to the API.  Runs unconditionally — not
             # gated on context_compressor — so orphans from session loading or
             # manual message manipulation are always caught.
-            api_messages = self._sanitize_api_messages(api_messages)
+            uncached_api_messages = self._sanitize_api_messages(api_messages)
+
+            # Apply Anthropic prompt caching for Claude models via OpenRouter.
+            # Auto-detected: if model name contains "claude" and base_url is OpenRouter,
+            # inject cache_control breakpoints (system + last 3 messages) to reduce
+            # input token costs by ~75% on multi-turn conversations.
+            #
+            # Keep an uncached copy around as well. If this turn falls back from
+            # Anthropic/Claude to a local Responses backend, reusing the
+            # cache_control-mutated message blocks would stringify structured
+            # content into the fallback request and break previous_response_id
+            # chaining on the next turn.
+            api_messages = uncached_api_messages
+            if self._use_prompt_caching:
+                api_messages = apply_anthropic_cache_control(
+                    copy.deepcopy(uncached_api_messages),
+                    cache_ttl=self._cache_ttl,
+                    native_anthropic=(self.api_mode == 'anthropic_messages'),
+                )
 
             # Calculate approximate request size for logging
             total_chars = sum(len(str(msg)) for msg in api_messages)
             approx_tokens = total_chars // 4  # Rough estimate: 4 chars per token
-            
+
             # Thinking spinner for quiet mode (animated during API call)
             thinking_spinner = None
             
@@ -6043,7 +7828,15 @@ class AIAgent:
 
             while retry_count < max_retries:
                 try:
-                    api_kwargs = self._build_api_kwargs(api_messages)
+                    if self._uses_stateful_local_responses():
+                        self._responses_current_raw_messages = copy.deepcopy(messages)
+                    else:
+                        self._responses_current_raw_messages = None
+
+                    request_api_messages = (
+                        api_messages if self._use_prompt_caching else uncached_api_messages
+                    )
+                    api_kwargs = self._build_api_kwargs(request_api_messages)
                     if self.api_mode == "codex_responses":
                         api_kwargs = self._preflight_codex_api_kwargs(api_kwargs, allow_stream=False)
 
@@ -6967,6 +8760,7 @@ class AIAgent:
                         )
                         if not duplicate_interim:
                             messages.append(interim_msg)
+                        self._commit_stateful_responses_turn(response, interim_msg)
 
                     if self._codex_incomplete_retries < 3:
                         if not self.quiet_mode:
@@ -7036,6 +8830,7 @@ class AIAgent:
 
                         assistant_msg = self._build_assistant_message(assistant_message, finish_reason)
                         messages.append(assistant_msg)
+                        self._commit_stateful_responses_turn(response, assistant_msg)
                         for tc in assistant_message.tool_calls:
                             if tc.function.name not in self.valid_tool_names:
                                 content = f"Tool '{tc.function.name}' does not exist. Available tools: {available}"
@@ -7091,6 +8886,7 @@ class AIAgent:
                             # Append the assistant message with its (broken) tool_calls
                             recovery_assistant = self._build_assistant_message(assistant_message, finish_reason)
                             messages.append(recovery_assistant)
+                            self._commit_stateful_responses_turn(response, recovery_assistant)
                             
                             # Respond with tool error results for each tool call
                             invalid_names = {name for name, _ in invalid_json_args}
@@ -7151,6 +8947,7 @@ class AIAgent:
                                 self._vprint(f"  ┊ 💬 {clean}")
                     
                     messages.append(assistant_msg)
+                    self._commit_stateful_responses_turn(response, assistant_msg)
 
                     # Close any open streaming display (response box, reasoning
                     # box) before tool execution begins.  Intermediate turns may
@@ -7347,6 +9144,7 @@ class AIAgent:
                         codex_ack_continuations += 1
                         interim_msg = self._build_assistant_message(assistant_message, "incomplete")
                         messages.append(interim_msg)
+                        self._commit_stateful_responses_turn(response, interim_msg)
 
                         continue_msg = {
                             "role": "user",
@@ -7373,6 +9171,7 @@ class AIAgent:
                     final_msg = self._build_assistant_message(assistant_message, finish_reason)
                     
                     messages.append(final_msg)
+                    self._commit_stateful_responses_turn(response, final_msg)
                     
                     if not self.quiet_mode:
                         self._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")
@@ -7449,6 +9248,9 @@ class AIAgent:
 
         # Persist session to both JSON log and SQLite
         self._persist_session(messages, conversation_history)
+
+        if final_response and not interrupted:
+            self._capture_episode_memory(original_user_message, final_response)
 
         # Sync conversation to Honcho for user modeling
         if final_response and not interrupted and sync_honcho:

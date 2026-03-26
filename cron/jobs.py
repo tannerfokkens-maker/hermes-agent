@@ -36,6 +36,7 @@ CRON_DIR = HERMES_DIR / "cron"
 JOBS_FILE = CRON_DIR / "jobs.json"
 OUTPUT_DIR = CRON_DIR / "output"
 ONESHOT_GRACE_SECONDS = 120
+_VALID_API_MODES = {"chat_completions", "codex_responses", "anthropic_messages"}
 
 
 def _normalize_skill_list(skill: Optional[str] = None, skills: Optional[Any] = None) -> List[str]:
@@ -62,6 +63,54 @@ def _apply_skill_fields(job: Dict[str, Any]) -> Dict[str, Any]:
     normalized["skills"] = skills
     normalized["skill"] = skills[0] if skills else None
     return normalized
+
+
+def _load_cron_default_route() -> Dict[str, str]:
+    """Load the optional cron.default_route block from config.yaml."""
+    cfg_path = HERMES_DIR / "config.yaml"
+    if not cfg_path.exists():
+        return {}
+
+    try:
+        import yaml
+
+        with open(cfg_path, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception:
+        return {}
+
+    cron_cfg = cfg.get("cron", {})
+    if not isinstance(cron_cfg, dict):
+        return {}
+    route_cfg = cron_cfg.get("default_route", {})
+    if not isinstance(route_cfg, dict):
+        return {}
+
+    route: Dict[str, str] = {}
+
+    model = route_cfg.get("model")
+    if isinstance(model, str) and model.strip():
+        route["model"] = model.strip()
+
+    provider = route_cfg.get("provider")
+    if isinstance(provider, str) and provider.strip():
+        route["provider"] = provider.strip()
+
+    base_url = route_cfg.get("base_url")
+    if isinstance(base_url, str) and base_url.strip():
+        route["base_url"] = base_url.strip().rstrip("/")
+
+    api_mode = route_cfg.get("api_mode")
+    if isinstance(api_mode, str):
+        normalized_mode = api_mode.strip().lower()
+        if normalized_mode in _VALID_API_MODES:
+            route["api_mode"] = normalized_mode
+
+    api_key = route_cfg.get("api_key")
+    if isinstance(api_key, str) and api_key.strip():
+        route["api_key"] = api_key.strip()
+
+    return route
 
 
 def _secure_dir(path: Path):
@@ -362,6 +411,7 @@ def create_job(
     model: Optional[str] = None,
     provider: Optional[str] = None,
     base_url: Optional[str] = None,
+    api_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Create a new cron job.
@@ -378,6 +428,7 @@ def create_job(
         model: Optional per-job model override
         provider: Optional per-job provider override
         base_url: Optional per-job base URL override
+        api_mode: Optional per-job API mode override
 
     Returns:
         The created job dict
@@ -400,12 +451,22 @@ def create_job(
     now = _hermes_now().isoformat()
 
     normalized_skills = _normalize_skill_list(skill, skills)
+    default_route = _load_cron_default_route()
     normalized_model = str(model).strip() if isinstance(model, str) else None
     normalized_provider = str(provider).strip() if isinstance(provider, str) else None
     normalized_base_url = str(base_url).strip().rstrip("/") if isinstance(base_url, str) else None
+    normalized_api_mode = str(api_mode).strip().lower() if isinstance(api_mode, str) else None
     normalized_model = normalized_model or None
     normalized_provider = normalized_provider or None
     normalized_base_url = normalized_base_url or None
+    normalized_api_mode = (
+        normalized_api_mode if normalized_api_mode in _VALID_API_MODES else None
+    )
+
+    normalized_model = normalized_model or default_route.get("model")
+    normalized_provider = normalized_provider or default_route.get("provider")
+    normalized_base_url = normalized_base_url or default_route.get("base_url")
+    normalized_api_mode = normalized_api_mode or default_route.get("api_mode")
 
     label_source = (prompt or (normalized_skills[0] if normalized_skills else None)) or "cron job"
     job = {
@@ -417,6 +478,7 @@ def create_job(
         "model": normalized_model,
         "provider": normalized_provider,
         "base_url": normalized_base_url,
+        "api_mode": normalized_api_mode,
         "schedule": parsed_schedule,
         "schedule_display": parsed_schedule.get("display", schedule),
         "repeat": {

@@ -5,16 +5,29 @@ Verifies that the agent cache correctly:
 - Rebuilds agents when config changes (model, provider, toolsets)
 - Updates reasoning_config in-place without rebuilding
 - Evicts on session reset
-- Evicts on fallback activation
+- Preserves local stateful fallback agents across turns
 - Preserves frozen system prompt across turns
 """
 
+import asyncio
 import hashlib
 import json
+import sys
 import threading
+import types
+import uuid
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _stub_context_length(monkeypatch):
+    monkeypatch.setattr(
+        "agent.context_compressor.get_model_context_length",
+        lambda *args, **kwargs: 131072,
+    )
 
 
 def _make_runner():
@@ -258,3 +271,144 @@ class TestAgentCacheLifecycle:
         cb3 = lambda *a: None
         agent.tool_progress_callback = cb3
         assert agent.tool_progress_callback is cb3
+
+
+class TestFallbackCachePolicy:
+    """Fallback cache policy should preserve local stateful responses only."""
+
+    def test_preserves_local_stateful_fallback_agent(self):
+        from gateway.run import GatewayRunner
+
+        class DummyAgent:
+            _fallback_activated = True
+
+            def _uses_stateful_local_responses(self):
+                return True
+
+        assert GatewayRunner._should_preserve_cached_fallback_agent(DummyAgent()) is True
+
+    def test_evicts_non_stateful_or_non_fallback_agents(self):
+        from gateway.run import GatewayRunner
+
+        class NonStatefulFallbackAgent:
+            _fallback_activated = True
+
+            def _uses_stateful_local_responses(self):
+                return False
+
+        class PrimaryAgent:
+            _fallback_activated = False
+
+            def _uses_stateful_local_responses(self):
+                return True
+
+        assert GatewayRunner._should_preserve_cached_fallback_agent(NonStatefulFallbackAgent()) is False
+        assert GatewayRunner._should_preserve_cached_fallback_agent(PrimaryAgent()) is False
+
+
+class TestGatewayStatefulResponsesHistory:
+    """Gateway history normalization must preserve stateful Responses chains."""
+
+    def test_plain_assistant_messages_keep_previous_response_id(self, monkeypatch):
+        sys.modules.setdefault("fire", types.SimpleNamespace(Fire=lambda *a, **k: None))
+        sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))
+        sys.modules.setdefault("fal_client", types.SimpleNamespace())
+
+        from gateway.config import Platform
+        from gateway.run import GatewayRunner
+        from gateway.session import SessionContext, SessionSource, build_session_context_prompt
+        import gateway.run as gateway_run
+        import run_agent
+
+        source = SessionSource(
+            platform=Platform.DISCORD,
+            chat_id="discord:gateway-stateful-test",
+            chat_name="Gateway Stateful Test",
+            chat_type="dm",
+            user_id="user_gateway_stateful_test",
+            user_name="Tanner",
+        )
+        session_id = f"gw_stateful_{uuid.uuid4().hex[:8]}"
+        session_key = "discord:gateway-stateful-test"
+        context = SessionContext(
+            source=source,
+            connected_platforms=[Platform.LOCAL, Platform.DISCORD],
+            home_channels={},
+            session_key=session_key,
+            session_id=session_id,
+        )
+        context_prompt = build_session_context_prompt(context, redact_pii=False)
+
+        runner = GatewayRunner()
+        runner._session_db = None
+        monkeypatch.setattr(
+            runner,
+            "_get_or_create_gateway_honcho",
+            lambda _session_key: (None, None),
+        )
+
+        route = {
+            "model": "qwen3.5-27b",
+            "provider": "custom",
+            "base_url": "http://localhost:1234/v1",
+            "api_mode": "codex_responses",
+            "api_key": "",
+            "command": None,
+            "args": [],
+        }
+        monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda *_args, **_kwargs: route["model"])
+        monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: dict(route))
+
+        recorded = []
+        counter = {"n": 0}
+
+        def fake_call(self, api_kwargs):
+            counter["n"] += 1
+            recorded.append(
+                {
+                    "previous_response_id": api_kwargs.get("previous_response_id"),
+                    "input_items": len(api_kwargs.get("input") or []),
+                }
+            )
+            rid = f"resp_fake_{counter['n']}"
+            text = "GW-ONE" if counter["n"] == 1 else "GW-TWO"
+            return SimpleNamespace(
+                id=rid,
+                status="completed",
+                output=[
+                    SimpleNamespace(
+                        type="message",
+                        content=[SimpleNamespace(type="output_text", text=text)],
+                    )
+                ],
+                output_text=text,
+                usage=SimpleNamespace(input_tokens=1, output_tokens=1, total_tokens=2),
+                model="qwen3.5-27b",
+            )
+
+        monkeypatch.setattr(run_agent.AIAgent, "_interruptible_api_call", fake_call)
+
+        async def _run():
+            first = await runner._run_agent(
+                message="say exactly GW-ONE",
+                context_prompt=context_prompt,
+                history=[],
+                source=source,
+                session_id=session_id,
+                session_key=session_key,
+            )
+            await runner._run_agent(
+                message="say exactly GW-TWO",
+                context_prompt=context_prompt,
+                history=first["messages"],
+                source=source,
+                session_id=session_id,
+                session_key=session_key,
+            )
+
+        asyncio.run(_run())
+
+        assert recorded[0]["previous_response_id"] is None
+        assert recorded[0]["input_items"] == 1
+        assert recorded[1]["previous_response_id"] == "resp_fake_1"
+        assert recorded[1]["input_items"] == 1

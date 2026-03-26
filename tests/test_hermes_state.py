@@ -264,6 +264,149 @@ class TestMessageStorage:
 
 
 # =========================================================================
+# Episode storage
+# =========================================================================
+
+class TestEpisodeStorage:
+    def test_add_and_search_episode(self, db):
+        db.create_session(session_id="s1", source="discord", user_id="user-1")
+
+        row_id = db.add_episode(
+            fingerprint="fp-blanket-1",
+            session_id="s1",
+            source="discord",
+            user_id="user-1",
+            summary="Tanner wrapped Leander in a blanket and they snuggled.",
+            excerpt="User: I wrapped you in a blanket.\nAssistant: It felt soft and cozy.",
+            search_text="blanket snuggled cozy wrapped together",
+            tags=["blanket", "snuggled", "cozy"],
+            source_message_ids=[11, 12],
+            salience=92,
+            started_at=time.time() - 30,
+            ended_at=time.time() - 10,
+        )
+
+        assert isinstance(row_id, int)
+
+        results = db.search_episodes(
+            "blanket",
+            source_filter=["discord"],
+            user_id_filter="user-1",
+        )
+
+        assert len(results) == 1
+        assert results[0]["fingerprint"] == "fp-blanket-1"
+        assert results[0]["summary"] == "Tanner wrapped Leander in a blanket and they snuggled."
+        assert results[0]["tags"] == ["blanket", "snuggled", "cozy"]
+        assert results[0]["source_message_ids"] == [11, 12]
+
+    def test_add_episode_ignores_duplicate_fingerprint(self, db):
+        db.create_session(session_id="s1", source="discord", user_id="user-1")
+
+        first_id = db.add_episode(
+            fingerprint="fp-dup-1",
+            session_id="s1",
+            source="discord",
+            user_id="user-1",
+            summary="Shared a cozy blanket moment.",
+            excerpt="User: blanket\nAssistant: cozy",
+            search_text="blanket cozy",
+            tags=["blanket"],
+            source_message_ids=[1, 2],
+            salience=80,
+            started_at=time.time() - 60,
+            ended_at=time.time() - 30,
+        )
+        second_id = db.add_episode(
+            fingerprint="fp-dup-1",
+            session_id="s1",
+            source="discord",
+            user_id="user-1",
+            summary="Shared a cozy blanket moment.",
+            excerpt="User: blanket\nAssistant: cozy",
+            search_text="blanket cozy",
+            tags=["blanket"],
+            source_message_ids=[1, 2],
+            salience=80,
+            started_at=time.time() - 60,
+            ended_at=time.time() - 30,
+        )
+
+        results = db.search_episodes(
+            "blanket",
+            source_filter=["discord"],
+            user_id_filter="user-1",
+        )
+
+        assert isinstance(first_id, int)
+        assert second_id is None
+        assert len(results) == 1
+        assert results[0]["ref_count"] == 2
+        assert results[0]["last_reinforced_at"] is not None
+
+    def test_mark_episode_recalled_updates_timestamp(self, db):
+        db.create_session(session_id="s1", source="discord", user_id="user-1")
+        episode_id = db.add_episode(
+            fingerprint="fp-recall-1",
+            session_id="s1",
+            source="discord",
+            user_id="user-1",
+            summary="Shared a warm blanket scene.",
+            excerpt="User: blanket\nAssistant: warm",
+            search_text="blanket warm",
+            tags=["blanket", "warm"],
+            salience=70,
+            started_at=time.time() - 60,
+            ended_at=time.time() - 30,
+        )
+
+        assert db.mark_episode_recalled(int(episode_id)) is True
+
+        results = db.list_episodes(source_filter=["discord"], user_id_filter="user-1")
+        assert results[0]["last_recalled_at"] is not None
+
+    def test_prune_stale_episodes_removes_weak_old_events(self, db):
+        db.create_session(session_id="s1", source="discord", user_id="user-1")
+        old_ts = time.time() - (60 * 86_400)
+        recent_ts = time.time() - (2 * 86_400)
+        db.add_episode(
+            fingerprint="fp-old-1",
+            session_id="s1",
+            source="discord",
+            user_id="user-1",
+            summary="Small stale scene.",
+            excerpt="User: hi\nAssistant: hi",
+            search_text="small stale scene",
+            salience=10,
+            started_at=old_ts,
+            ended_at=old_ts,
+        )
+        db.add_episode(
+            fingerprint="fp-recent-1",
+            session_id="s1",
+            source="discord",
+            user_id="user-1",
+            summary="Recent cozy blanket memory.",
+            excerpt="User: blanket\nAssistant: cozy",
+            search_text="blanket cozy",
+            tags=["blanket"],
+            salience=82,
+            started_at=recent_ts,
+            ended_at=recent_ts,
+        )
+
+        deleted = db.prune_stale_episodes(
+            source_filter=["discord"],
+            user_id_filter="user-1",
+        )
+        remaining = db.list_episodes(source_filter=["discord"], user_id_filter="user-1")
+
+        assert deleted == 1
+        assert len(remaining) == 1
+        assert remaining[0]["summary"] == "Recent cozy blanket memory."
+
+
+# =========================================================================
 # FTS5 search
 # =========================================================================
 
@@ -294,6 +437,23 @@ class TestFTS5Search:
         # Should only find the telegram message
         sources = [r["source"] for r in results]
         assert all(s == "telegram" for s in sources)
+
+    def test_search_with_user_id_filter(self, db):
+        db.create_session(session_id="s1", source="discord", user_id="user-1")
+        db.append_message("s1", role="user", content="We used the blanket yesterday")
+
+        db.create_session(session_id="s2", source="discord", user_id="user-2")
+        db.append_message("s2", role="user", content="I bought a blanket weeks ago")
+
+        results = db.search_messages(
+            "blanket",
+            source_filter=["discord"],
+            user_id_filter="user-1",
+        )
+
+        assert len(results) == 1
+        assert results[0]["session_id"] == "s1"
+        assert results[0]["user_id"] == "user-1"
 
     def test_search_default_sources_include_acp(self, db):
         db.create_session(session_id="s1", source="acp")
@@ -815,6 +975,7 @@ class TestSchemaInit:
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
         )
         tables = {row[0] for row in cursor.fetchall()}
+        assert "episodes" in tables
         assert "sessions" in tables
         assert "messages" in tables
         assert "schema_version" in tables
@@ -822,7 +983,7 @@ class TestSchemaInit:
     def test_schema_version(self, db):
         cursor = db._conn.execute("SELECT version FROM schema_version")
         version = cursor.fetchone()[0]
-        assert version == 6
+        assert version == 7
 
     def test_title_column_exists(self, db):
         """Verify the title column was created in the sessions table."""
@@ -878,17 +1039,23 @@ class TestSchemaInit:
         conn.commit()
         conn.close()
 
-        # Open with SessionDB — should migrate to v6
+        # Open with SessionDB — should migrate to the current schema version.
         migrated_db = SessionDB(db_path=db_path)
 
         # Verify migration
         cursor = migrated_db._conn.execute("SELECT version FROM schema_version")
-        assert cursor.fetchone()[0] == 6
+        assert cursor.fetchone()[0] == 7
 
-        # Verify title column exists and is NULL for existing sessions
+        # Verify title column exists and is NULL for existing sessions.
         session = migrated_db.get_session("existing")
         assert session is not None
         assert session["title"] is None
+
+        # Verify episode table exists after migration.
+        cursor = migrated_db._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='episodes'"
+        )
+        assert cursor.fetchone() is not None
 
         # Verify we can set title on migrated session
         assert migrated_db.set_session_title("existing", "Migrated Title") is True

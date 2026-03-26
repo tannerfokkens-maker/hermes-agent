@@ -27,7 +27,7 @@ from typing import Dict, Any, List, Optional
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -86,6 +86,38 @@ CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
 """
 
+EPISODES_SQL = """
+CREATE TABLE IF NOT EXISTS episodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL UNIQUE,
+    session_id TEXT REFERENCES sessions(id),
+    source TEXT NOT NULL,
+    user_id TEXT,
+    kind TEXT DEFAULT 'event',
+    source_kind TEXT DEFAULT 'turn_capture',
+    summary TEXT NOT NULL,
+    excerpt TEXT,
+    tags TEXT,
+    source_message_ids TEXT,
+    search_text TEXT NOT NULL,
+    salience INTEGER DEFAULT 0,
+    ref_count INTEGER DEFAULT 1,
+    last_reinforced_at REAL,
+    last_recalled_at REAL,
+    consolidated_at REAL,
+    started_at REAL NOT NULL,
+    ended_at REAL NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_episodes_source ON episodes(source);
+CREATE INDEX IF NOT EXISTS idx_episodes_user ON episodes(user_id);
+CREATE INDEX IF NOT EXISTS idx_episodes_started ON episodes(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_episodes_session ON episodes(session_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_episodes_kind_started ON episodes(kind, started_at DESC);
+"""
+
 FTS_SQL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
@@ -104,6 +136,27 @@ END;
 CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
     INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
+"""
+
+EPISODES_FTS_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+    search_text,
+    content=episodes,
+    content_rowid=id
+);
+
+CREATE TRIGGER IF NOT EXISTS episodes_fts_insert AFTER INSERT ON episodes BEGIN
+    INSERT INTO episodes_fts(rowid, search_text) VALUES (new.id, new.search_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS episodes_fts_delete AFTER DELETE ON episodes BEGIN
+    INSERT INTO episodes_fts(episodes_fts, rowid, search_text) VALUES('delete', old.id, old.search_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS episodes_fts_update AFTER UPDATE ON episodes BEGIN
+    INSERT INTO episodes_fts(episodes_fts, rowid, search_text) VALUES('delete', old.id, old.search_text);
+    INSERT INTO episodes_fts(rowid, search_text) VALUES (new.id, new.search_text);
 END;
 """
 
@@ -140,6 +193,7 @@ class SessionDB:
         cursor = self._conn.cursor()
 
         cursor.executescript(SCHEMA_SQL)
+        cursor.executescript(EPISODES_SQL)
 
         # Check schema version and run migrations
         cursor.execute("SELECT version FROM schema_version LIMIT 1")
@@ -215,6 +269,22 @@ class SessionDB:
                     except sqlite3.OperationalError:
                         pass  # Column already exists
                 cursor.execute("UPDATE schema_version SET version = 6")
+            if current_version < 7:
+                new_episode_columns = [
+                    ("kind", "TEXT DEFAULT 'event'"),
+                    ("source_kind", "TEXT DEFAULT 'turn_capture'"),
+                    ("ref_count", "INTEGER DEFAULT 1"),
+                    ("last_reinforced_at", "REAL"),
+                    ("last_recalled_at", "REAL"),
+                    ("consolidated_at", "REAL"),
+                ]
+                for name, column_type in new_episode_columns:
+                    try:
+                        safe_name = name.replace('"', '""')
+                        cursor.execute(f'ALTER TABLE episodes ADD COLUMN "{safe_name}" {column_type}')
+                    except sqlite3.OperationalError:
+                        pass
+                cursor.execute("UPDATE schema_version SET version = 7")
 
         # Unique title index — always ensure it exists (safe to run after migrations
         # since the title column is guaranteed to exist at this point)
@@ -231,6 +301,11 @@ class SessionDB:
             cursor.execute("SELECT * FROM messages_fts LIMIT 0")
         except sqlite3.OperationalError:
             cursor.executescript(FTS_SQL)
+
+        try:
+            cursor.execute("SELECT * FROM episodes_fts LIMIT 0")
+        except sqlite3.OperationalError:
+            cursor.executescript(EPISODES_FTS_SQL)
 
         self._conn.commit()
 
@@ -773,6 +848,343 @@ class SessionDB:
         return messages
 
     # =========================================================================
+    # Episode memory
+    # =========================================================================
+
+    def add_episode(
+        self,
+        *,
+        fingerprint: str,
+        source: str,
+        summary: str,
+        excerpt: str,
+        search_text: str,
+        started_at: float,
+        ended_at: float,
+        session_id: str = None,
+        user_id: str = None,
+        kind: str = "event",
+        source_kind: str = "turn_capture",
+        tags: List[str] | None = None,
+        source_message_ids: List[int] | None = None,
+        salience: int = 0,
+        consolidated_at: float | None = None,
+    ) -> Optional[int]:
+        """Insert an episodic memory if it does not already exist."""
+        if not fingerprint or not source or not summary or not search_text:
+            return None
+
+        now_ts = time.time()
+        clean_tags = [str(tag).strip() for tag in (tags or []) if str(tag).strip()]
+        clean_ids = []
+        for value in source_message_ids or []:
+            try:
+                clean_ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        with self._lock:
+            cursor = self._conn.execute(
+                """INSERT OR IGNORE INTO episodes (
+                       fingerprint, session_id, source, user_id, kind, source_kind,
+                       summary, excerpt, tags, source_message_ids, search_text, salience,
+                       ref_count, last_reinforced_at, last_recalled_at, consolidated_at,
+                       started_at, ended_at, created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    fingerprint,
+                    session_id,
+                    source,
+                    user_id,
+                    kind,
+                    source_kind,
+                    summary,
+                    excerpt,
+                    json.dumps(clean_tags) if clean_tags else None,
+                    json.dumps(clean_ids) if clean_ids else None,
+                    search_text,
+                    int(salience or 0),
+                    1,
+                    now_ts,
+                    None,
+                    consolidated_at,
+                    float(started_at),
+                    float(ended_at),
+                    now_ts,
+                    now_ts,
+                ),
+            )
+            self._conn.commit()
+            if cursor.rowcount == 0:
+                existing_row = self._conn.execute(
+                    """SELECT id, summary, excerpt, tags, source_message_ids, search_text,
+                              salience, ended_at, ref_count, consolidated_at
+                       FROM episodes WHERE fingerprint = ?""",
+                    (fingerprint,),
+                ).fetchone()
+                if existing_row:
+                    existing = dict(existing_row)
+                    try:
+                        existing_tags = json.loads(existing.get("tags") or "[]")
+                    except (json.JSONDecodeError, TypeError):
+                        existing_tags = []
+                    try:
+                        existing_ids = json.loads(existing.get("source_message_ids") or "[]")
+                    except (json.JSONDecodeError, TypeError):
+                        existing_ids = []
+                    merged_tags = list(dict.fromkeys([str(tag).strip() for tag in existing_tags + clean_tags if str(tag).strip()]))
+                    merged_ids = []
+                    for value in existing_ids + clean_ids:
+                        try:
+                            merged_ids.append(int(value))
+                        except (TypeError, ValueError):
+                            continue
+                    merged_ids = list(dict.fromkeys(merged_ids))
+                    merged_search_parts = [
+                        str(existing.get("search_text") or "").strip(),
+                        str(search_text or "").strip(),
+                    ]
+                    merged_search_text = re.sub(r"\s+", " ", " ".join(part for part in merged_search_parts if part)).strip()
+                    if len(merged_search_text) > 2400:
+                        merged_search_text = merged_search_text[:2400].rstrip()
+                    merged_summary = summary if len(summary or "") > len(existing.get("summary") or "") else existing.get("summary")
+                    merged_excerpt = excerpt if len(excerpt or "") > len(existing.get("excerpt") or "") else existing.get("excerpt")
+                    merged_consolidated_at = existing.get("consolidated_at")
+                    if merged_consolidated_at is None:
+                        merged_consolidated_at = consolidated_at
+                    self._conn.execute(
+                        """UPDATE episodes
+                           SET session_id = COALESCE(session_id, ?),
+                               user_id = COALESCE(user_id, ?),
+                               kind = COALESCE(kind, ?),
+                               source_kind = COALESCE(source_kind, ?),
+                               summary = ?,
+                               excerpt = ?,
+                               tags = ?,
+                               source_message_ids = ?,
+                               search_text = ?,
+                               salience = MAX(salience, ?),
+                               ended_at = MAX(ended_at, ?),
+                               updated_at = ?,
+                               ref_count = COALESCE(ref_count, 1) + 1,
+                               last_reinforced_at = ?,
+                               consolidated_at = ?
+                           WHERE fingerprint = ?""",
+                        (
+                            session_id,
+                            user_id,
+                            kind,
+                            source_kind,
+                            merged_summary,
+                            merged_excerpt,
+                            json.dumps(merged_tags) if merged_tags else None,
+                            json.dumps(merged_ids) if merged_ids else None,
+                            merged_search_text,
+                            int(salience or 0),
+                            float(ended_at),
+                            now_ts,
+                            now_ts,
+                            merged_consolidated_at,
+                            fingerprint,
+                        ),
+                    )
+                    self._conn.commit()
+                return None
+            row_id = cursor.lastrowid
+        return int(row_id) if row_id else None
+
+    def search_episodes(
+        self,
+        query: str,
+        source_filter: List[str] = None,
+        user_id_filter: str = None,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Search stored episodic memories via FTS5."""
+        if not query or not query.strip():
+            return []
+
+        query = self._sanitize_fts5_query(query)
+        if not query:
+            return []
+
+        where_clauses = ["episodes_fts MATCH ?"]
+        params: list = [query]
+
+        if source_filter is not None:
+            placeholders = ",".join("?" for _ in source_filter)
+            where_clauses.append(f"e.source IN ({placeholders})")
+            params.extend(source_filter)
+
+        if user_id_filter is not None:
+            where_clauses.append("e.user_id = ?")
+            params.append(user_id_filter)
+
+        where_sql = " AND ".join(where_clauses)
+        params.extend([limit, offset])
+
+        sql = f"""
+            SELECT
+                e.id,
+                e.fingerprint,
+                e.session_id,
+                e.source,
+                e.user_id,
+                e.kind,
+                e.source_kind,
+                e.summary,
+                e.excerpt,
+                e.tags,
+                e.source_message_ids,
+                e.salience,
+                e.ref_count,
+                e.last_reinforced_at,
+                e.last_recalled_at,
+                e.consolidated_at,
+                e.started_at,
+                e.ended_at,
+                snippet(episodes_fts, 0, '>>>', '<<<', '...', 24) AS snippet
+            FROM episodes_fts
+            JOIN episodes e ON e.id = episodes_fts.rowid
+            WHERE {where_sql}
+            ORDER BY rank, e.salience DESC, e.ended_at DESC
+            LIMIT ? OFFSET ?
+        """
+
+        with self._lock:
+            try:
+                cursor = self._conn.execute(sql, params)
+            except sqlite3.OperationalError:
+                return []
+            rows = [dict(row) for row in cursor.fetchall()]
+
+        for row in rows:
+            for key in ("tags", "source_message_ids"):
+                if row.get(key):
+                    try:
+                        row[key] = json.loads(row[key])
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+        return rows
+
+    def list_episodes(
+        self,
+        *,
+        source_filter: List[str] = None,
+        user_id_filter: str = None,
+        kind_filter: str = None,
+        since_ts: float | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """List stored episodes with optional filtering."""
+        where_clauses = ["1=1"]
+        params: list[Any] = []
+
+        if source_filter is not None:
+            placeholders = ",".join("?" for _ in source_filter)
+            where_clauses.append(f"source IN ({placeholders})")
+            params.extend(source_filter)
+
+        if user_id_filter is not None:
+            where_clauses.append("user_id = ?")
+            params.append(user_id_filter)
+
+        if kind_filter is not None:
+            where_clauses.append("kind = ?")
+            params.append(kind_filter)
+
+        if since_ts is not None:
+            where_clauses.append("ended_at >= ?")
+            params.append(float(since_ts))
+
+        params.extend([limit, offset])
+        sql = f"""
+            SELECT
+                id, fingerprint, session_id, source, user_id, kind, source_kind,
+                summary, excerpt, tags, source_message_ids, search_text, salience,
+                ref_count, last_reinforced_at, last_recalled_at, consolidated_at,
+                started_at, ended_at, created_at, updated_at
+            FROM episodes
+            WHERE {" AND ".join(where_clauses)}
+            ORDER BY ended_at DESC, salience DESC
+            LIMIT ? OFFSET ?
+        """
+
+        with self._lock:
+            cursor = self._conn.execute(sql, params)
+            rows = [dict(row) for row in cursor.fetchall()]
+
+        for row in rows:
+            for key in ("tags", "source_message_ids"):
+                if row.get(key):
+                    try:
+                        row[key] = json.loads(row[key])
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+        return rows
+
+    def mark_episode_recalled(self, episode_id: int, at: float | None = None) -> bool:
+        """Record that an episode was surfaced to the model."""
+        if episode_id is None:
+            return False
+        recall_ts = float(at or time.time())
+        with self._lock:
+            cursor = self._conn.execute(
+                """UPDATE episodes
+                   SET last_recalled_at = ?, updated_at = ?
+                   WHERE id = ?""",
+                (recall_ts, recall_ts, int(episode_id)),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def prune_stale_episodes(
+        self,
+        *,
+        older_than_days: int = 45,
+        source_filter: List[str] = None,
+        user_id_filter: str = None,
+        kind_filter: str = "event",
+        max_salience: int = 35,
+        max_ref_count: int = 1,
+        recall_grace_days: int = 21,
+    ) -> int:
+        """Delete weak old episodic memories that have not been revisited."""
+        cutoff_ts = time.time() - (older_than_days * 86_400)
+        recall_cutoff_ts = time.time() - (recall_grace_days * 86_400)
+
+        where_clauses = [
+            "ended_at < ?",
+            "COALESCE(salience, 0) <= ?",
+            "COALESCE(ref_count, 1) <= ?",
+            "consolidated_at IS NULL",
+            "(last_recalled_at IS NULL OR last_recalled_at < ?)",
+        ]
+        params: list[Any] = [cutoff_ts, int(max_salience), int(max_ref_count), recall_cutoff_ts]
+
+        if source_filter is not None:
+            placeholders = ",".join("?" for _ in source_filter)
+            where_clauses.append(f"source IN ({placeholders})")
+            params.extend(source_filter)
+
+        if user_id_filter is not None:
+            where_clauses.append("user_id = ?")
+            params.append(user_id_filter)
+
+        if kind_filter is not None:
+            where_clauses.append("kind = ?")
+            params.append(kind_filter)
+
+        with self._lock:
+            cursor = self._conn.execute(
+                f"DELETE FROM episodes WHERE {' AND '.join(where_clauses)}",
+                params,
+            )
+            self._conn.commit()
+        return int(cursor.rowcount or 0)
+
+    # =========================================================================
     # Search
     # =========================================================================
 
@@ -831,6 +1243,7 @@ class SessionDB:
         query: str,
         source_filter: List[str] = None,
         exclude_sources: List[str] = None,
+        user_id_filter: str = None,
         role_filter: List[str] = None,
         limit: int = 20,
         offset: int = 0,
@@ -868,6 +1281,10 @@ class SessionDB:
             where_clauses.append(f"s.source NOT IN ({exclude_placeholders})")
             params.extend(exclude_sources)
 
+        if user_id_filter is not None:
+            where_clauses.append("s.user_id = ?")
+            params.append(user_id_filter)
+
         if role_filter:
             role_placeholders = ",".join("?" for _ in role_filter)
             where_clauses.append(f"m.role IN ({role_placeholders})")
@@ -886,6 +1303,7 @@ class SessionDB:
                 m.timestamp,
                 m.tool_name,
                 s.source,
+                s.user_id,
                 s.model,
                 s.started_at AS session_started
             FROM messages_fts

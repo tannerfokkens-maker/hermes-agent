@@ -358,18 +358,46 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         # Provider routing
         pr = _cfg.get("provider_routing", {})
         smart_routing = _cfg.get("smart_model_routing", {}) or {}
+        cron_default_route = {}
+        _cron_cfg = _cfg.get("cron", {})
+        if isinstance(_cron_cfg, dict):
+            _default_route = _cron_cfg.get("default_route", {})
+            if isinstance(_default_route, dict):
+                cron_default_route = _default_route
 
         from hermes_cli.runtime_provider import (
             resolve_runtime_provider,
             format_runtime_provider_error,
         )
         try:
+            job_base_url = str(job.get("base_url") or "").strip().rstrip("/")
+            job_provider = str(job.get("provider") or "").strip().lower()
+            job_api_key = str(job.get("api_key") or "").strip()
+            default_base_url = str(cron_default_route.get("base_url") or "").strip().rstrip("/")
+            default_provider = str(cron_default_route.get("provider") or "").strip().lower()
+            default_api_key = str(cron_default_route.get("api_key") or "").strip()
+
+            if (
+                not job_api_key
+                and job_provider
+                and job_base_url
+                and job_provider == default_provider
+                and job_base_url == default_base_url
+                and default_api_key
+            ):
+                job_api_key = default_api_key
+
             runtime_kwargs = {
                 "requested": job.get("provider") or os.getenv("HERMES_INFERENCE_PROVIDER"),
             }
-            if job.get("base_url"):
-                runtime_kwargs["explicit_base_url"] = job.get("base_url")
+            if job_base_url:
+                runtime_kwargs["explicit_base_url"] = job_base_url
+            if job_api_key:
+                runtime_kwargs["explicit_api_key"] = job_api_key
             runtime = resolve_runtime_provider(**runtime_kwargs)
+            job_api_mode = str(job.get("api_mode") or "").strip().lower()
+            if job_api_mode in {"chat_completions", "codex_responses", "anthropic_messages"}:
+                runtime["api_mode"] = job_api_mode
         except Exception as exc:
             message = format_runtime_provider_error(exc)
             raise RuntimeError(message) from exc
@@ -412,8 +440,13 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         )
         
         result = agent.run_conversation(prompt)
-        
+
         final_response = result.get("final_response", "") or ""
+        completed = result.get("completed")
+        failed = bool(result.get("failed"))
+        partial = bool(result.get("partial"))
+        agent_error = (result.get("error") or "").strip()
+
         # Use a separate variable for log display; keep final_response clean
         # for delivery logic (empty response = no delivery).
         logged_response = final_response if final_response else "(No response generated)"
@@ -432,7 +465,35 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
 
 {logged_response}
 """
-        
+
+        agent_failed = failed or completed is False or bool(agent_error)
+        if agent_failed:
+            error_msg = agent_error or "Cron agent did not complete successfully."
+            if partial:
+                error_msg = f"{error_msg} (partial)"
+            output = f"""# Cron Job: {job_name} (FAILED)
+
+**Job ID:** {job_id}
+**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}
+**Schedule:** {job.get('schedule_display', 'N/A')}
+
+## Prompt
+
+{prompt}
+
+## Response
+
+{logged_response}
+
+## Error
+
+```
+{error_msg}
+```
+"""
+            logger.error("Job '%s' failed: %s", job_name, error_msg)
+            return False, output, final_response, error_msg
+
         logger.info("Job '%s' completed successfully", job_name)
         return True, output, final_response, None
         

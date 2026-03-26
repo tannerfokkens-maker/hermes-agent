@@ -8,7 +8,9 @@ are made.
 import json
 import logging
 import re
+import time
 import uuid
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,8 +19,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import run_agent
+from hermes_state import SessionDB
 from honcho_integration.client import HonchoClientConfig
-from run_agent import AIAgent, _inject_honcho_turn_context
+from run_agent import (
+    AIAgent,
+    _build_honcho_memory_section,
+    _format_episode_pattern_section,
+    _format_recent_episode_recall_section,
+    _format_duration,
+    _inject_honcho_turn_context,
+    _project_honcho_card,
+    _select_episode_capture_scene,
+    _select_recent_episode_matches,
+    _inject_turn_time_context,
+)
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 
 
@@ -1163,6 +1177,43 @@ class TestRunConversation:
         assert result["final_response"] == "Final answer"
         assert result["completed"] is True
 
+    def test_run_conversation_persists_salient_episode_memory(self, agent, tmp_path):
+        self._setup_agent(agent)
+        db = SessionDB(tmp_path / "episode_capture.db")
+        try:
+            db.create_session(session_id="session-episode", source="discord", user_id="user-123")
+            agent._session_db = db
+            agent.session_id = "session-episode"
+
+            resp = _mock_response(
+                content="*settles into the blanket with you, warm and snug against your chest*",
+                finish_reason="stop",
+            )
+            agent.client.chat.completions.create.return_value = resp
+
+            with (
+                patch.object(agent, "_save_session_log"),
+                patch.object(agent, "_save_trajectory"),
+                patch.object(agent, "_cleanup_task_resources"),
+            ):
+                result = agent.run_conversation(
+                    "do you remember when we wrapped up in the blanket and snuggled?",
+                    sync_honcho=False,
+                )
+
+            episodes = db.search_episodes(
+                "blanket",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            )
+
+            assert result["final_response"].startswith("*settles into the blanket")
+            assert len(episodes) == 1
+            assert "blanket" in episodes[0]["summary"].lower() or "blanket" in episodes[0]["excerpt"].lower()
+            assert episodes[0]["salience"] >= 60
+        finally:
+            db.close()
+
     def test_tool_calls_then_stop(self, agent):
         self._setup_agent(agent)
         tc = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
@@ -1729,6 +1780,20 @@ class TestSystemPromptStability:
         assert "Honcho memory was retrieved from prior sessions" in content
         assert "## Honcho Memory" in content
 
+    def test_inject_turn_time_context_appends_system_note(self):
+        content = _inject_turn_time_context("hello", "Current local time: Tue Mar 24 2026 08:18 PM PDT\nSession elapsed: 5m 2s")
+        assert "hello" in content
+        assert "Time context for this turn only" in content
+        assert "Current local time:" in content
+        assert "Session elapsed:" in content
+
+    def test_format_duration_renders_compact_elapsed_values(self):
+        from datetime import timedelta
+
+        assert _format_duration(timedelta(seconds=9)) == "9s"
+        assert _format_duration(timedelta(seconds=125)) == "2m 5s"
+        assert _format_duration(timedelta(hours=2, minutes=3)) == "2h 3m"
+
     def test_honcho_continuing_session_keeps_turn_context_out_of_system_prompt(self, agent):
         captured = {}
 
@@ -1770,6 +1835,45 @@ class TestSystemPromptStability:
         assert "prior context" in current_user["content"]
         assert "Honcho memory was retrieved from prior sessions" in current_user["content"]
 
+    def test_run_conversation_injects_time_context_only_into_current_turn_user_message(self, agent):
+        captured = {}
+
+        def _fake_api_call(api_kwargs):
+            captured.update(api_kwargs)
+            return _mock_response(content="done", finish_reason="stop")
+
+        conversation_history = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi there"},
+        ]
+        agent._use_prompt_caching = False
+
+        with (
+            patch.object(agent, "_queue_honcho_prefetch"),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch.object(agent, "_interruptible_api_call", side_effect=_fake_api_call),
+            patch("run_agent._format_duration", return_value="2h 5m"),
+            patch("hermes_time.now") as mock_now,
+            patch("hermes_time.get_timezone_name", return_value="America/Los_Angeles"),
+        ):
+            from datetime import datetime, timezone
+
+            agent._session_started_at = datetime(2026, 3, 24, 18, 0, tzinfo=timezone.utc)
+            mock_now.return_value = datetime(2026, 3, 24, 20, 5, tzinfo=timezone.utc)
+            result = agent.run_conversation("what time is it feeling like?", conversation_history=conversation_history)
+
+        assert result["completed"] is True
+        api_messages = captured["messages"]
+        assert api_messages[0]["role"] == "system"
+        assert "Current local time:" not in api_messages[0]["content"]
+        current_user = api_messages[-1]
+        assert current_user["role"] == "user"
+        assert "what time is it feeling like?" in current_user["content"]
+        assert "Current local time: Tue Mar 24 2026 08:05 PM America/Los_Angeles" in current_user["content"]
+        assert "Session elapsed: 2h 5m" in current_user["content"]
+
     def test_honcho_prefetch_runs_on_first_turn(self):
         """Honcho prefetch should run when conversation_history is empty."""
         conversation_history = []
@@ -1804,7 +1908,7 @@ class TestSystemPromptStability:
             result = agent.run_conversation("synthetic flush turn", sync_honcho=False)
 
         assert result["completed"] is True
-        assert captured["messages"][-1]["content"] == "synthetic flush turn"
+        assert captured["messages"][-1]["content"].startswith("synthetic flush turn")
         mock_sync.assert_not_called()
         mock_prefetch.assert_not_called()
 
@@ -1953,6 +2057,493 @@ class TestHonchoActivation:
 
 
 class TestHonchoPrefetchScheduling:
+    def test_honcho_prefetch_prefers_card_and_can_omit_ai_context(self, agent):
+        agent._honcho = MagicMock()
+        agent._honcho_session_key = "session-key"
+        agent._honcho_config = HonchoClientConfig(
+            enabled=True,
+            api_key="honcho-key",
+            ai_peer="leander",
+            include_ai_context=False,
+        )
+        agent._honcho.pop_context_result.return_value = {
+            "representation": "Verbose user representation that should not be injected",
+            "card": (
+                "PREFERENCE: Wants casual communication with concise replies when asked\n"
+                "Current Focus: Debugging LM Studio"
+            ),
+            "ai_representation": "Assistant identity should be omitted",
+            "ai_card": "- AI likes poetry",
+        }
+        agent._honcho.pop_dialectic_result.return_value = "Continue debugging the cache behavior."
+
+        context = agent._honcho_prefetch("can we just talk normally for a sec?")
+
+        assert "## User profile" in context
+        assert "casual communication with concise replies" in context
+        assert "Verbose user representation" not in context
+        assert "Assistant identity should be omitted" not in context
+        assert "Continuity synthesis" in context
+
+    def test_honcho_prefetch_adds_query_relevant_context_for_current_turn(self, agent):
+        agent._honcho = MagicMock()
+        agent._honcho_session_key = "session-key"
+        agent._honcho_config = HonchoClientConfig(
+            enabled=True,
+            api_key="honcho-key",
+            ai_peer="leander",
+            include_ai_context=False,
+        )
+        agent._honcho.pop_context_result.return_value = {
+            "representation": "Prefers warm, natural conversation.",
+            "card": "Relationship: Values warmth and honesty with Leander",
+        }
+        agent._honcho.get_query_context.return_value = {
+            "representation": "Yesterday there was a poopy pullup accident that felt embarrassing.",
+            "card": "Recent event: Had a poopy pullup accident yesterday and felt embarrassed.",
+        }
+        agent._honcho.pop_dialectic_result.return_value = ""
+
+        context = agent._honcho_prefetch("do you remember the poopy accident from yesterday?")
+
+        assert "## Relevant Honcho gist" in context
+        assert "poopy pullup accident" in context
+        assert "## User profile" in context
+        agent._honcho.get_query_context.assert_called_once_with(
+            "session-key",
+            "do you remember the poopy accident from yesterday?",
+        )
+
+    def test_honcho_prefetch_adds_recent_episode_recall_for_temporal_memory_turns(self, agent):
+        yesterday_ts = str(datetime.fromisoformat("2026-03-25T05:28:00-07:00").timestamp())
+        agent._honcho = MagicMock()
+        agent._honcho_session_key = "session-key"
+        agent._honcho_config = HonchoClientConfig(
+            enabled=True,
+            api_key="honcho-key",
+            ai_peer="leander",
+            include_ai_context=False,
+        )
+        agent._session_db = MagicMock()
+        agent.session_id = "session-42"
+        agent._session_db.get_session.return_value = {
+            "id": "session-42",
+            "source": "discord",
+            "user_id": "user-123",
+        }
+        agent._session_db.search_messages.return_value = [
+            {
+                "id": 7,
+                "session_id": "older-session",
+                "role": "user",
+                "snippet": ">>>blanket<<<",
+                "timestamp": "1710871680",
+                "context": [
+                    {"role": "user", "content": "Weeks ago we talked about buying a blanket."},
+                ],
+            },
+            {
+                "id": 8,
+                "session_id": "yesterday-session",
+                "role": "user",
+                "snippet": ">>>blanket<<<",
+                "timestamp": yesterday_ts,
+                "context": [
+                    {"role": "user", "content": "You wrapped Leander in a blanket and we snuggled in bed."},
+                    {"role": "assistant", "content": "It felt soft and safe and very sweet."},
+                ],
+            },
+        ]
+        agent._honcho.pop_context_result.return_value = {
+            "representation": "Prefers warm, natural conversation.",
+            "card": "Relationship: Values warmth and honesty with Leander",
+        }
+        agent._honcho.get_query_context.return_value = {}
+        agent._honcho.pop_dialectic_result.return_value = ""
+
+        with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+            context = agent._honcho_prefetch("do you remember when we used the blanket yesterday?")
+
+        assert "## Recent episode recall" in context
+        assert "wrapped Leander in a blanket and we snuggled" in context
+        agent._session_db.search_messages.assert_called_once_with(
+            query="used OR blanket",
+            source_filter=["discord"],
+            user_id_filter="user-123",
+            role_filter=["user", "assistant"],
+            limit=12,
+            offset=0,
+        )
+
+    def test_recent_episode_recall_prefers_stored_episode_memories(self, agent):
+        yesterday_ts = str(datetime.fromisoformat("2026-03-25T21:10:00-07:00").timestamp())
+        agent._session_db = MagicMock()
+        agent.session_id = "session-42"
+        agent._session_db.get_session.return_value = {
+            "id": "session-42",
+            "source": "discord",
+            "user_id": "user-123",
+        }
+        agent._session_db.search_episodes.return_value = [
+            {
+                "id": 99,
+                "fingerprint": "fp-blanket",
+                "session_id": "session-40",
+                "source": "discord",
+                "user_id": "user-123",
+                "summary": "Tanner wrapped Leander in a blanket and they snuggled together in bed.",
+                "excerpt": (
+                    "User: I wrapped you in the blanket.\n"
+                    "Assistant: It felt warm and safe and very cuddly."
+                ),
+                "tags": ["blanket", "snuggled", "cozy"],
+                "started_at": yesterday_ts,
+                "ended_at": yesterday_ts,
+                "salience": 94,
+            }
+        ]
+
+        with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+            context = agent._recent_episode_recall("do you remember when we used the blanket yesterday?")
+
+        assert "## Recent episode recall" in context
+        assert "wrapped Leander in a blanket" in context
+        assert "warm and safe" in context
+        agent._session_db.search_messages.assert_not_called()
+
+    def test_recent_episode_recall_backfills_transcript_hits_into_episode_store(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_backfill.db")
+        try:
+            db.create_session(session_id="session-now", source="discord", user_id="user-123")
+            db.create_session(session_id="session-old", source="discord", user_id="user-123")
+            user_msg_id = db.append_message(
+                "session-old",
+                role="user",
+                content="I wrapped you in the blanket and we snuggled together in bed.",
+            )
+            assistant_msg_id = db.append_message(
+                "session-old",
+                role="assistant",
+                content="It felt warm and safe and very cuddly.",
+            )
+            yesterday_ts = datetime.fromisoformat("2026-03-25T21:10:00-07:00").timestamp()
+            db._conn.execute(
+                "UPDATE messages SET timestamp = ? WHERE id IN (?, ?)",
+                (yesterday_ts, user_msg_id, assistant_msg_id),
+            )
+            db._conn.commit()
+
+            agent._session_db = db
+            agent.session_id = "session-now"
+
+            with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+                first_context = agent._recent_episode_recall("do you remember when we used the blanket yesterday?")
+
+            stored_after_first = db.search_episodes(
+                "blanket",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            )
+
+            with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+                second_context = agent._recent_episode_recall("do you remember when we used the blanket yesterday?")
+
+            stored_after_second = db.search_episodes(
+                "blanket",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            )
+
+            assert "[Transcript recall]" in first_context
+            assert len(stored_after_first) == 1
+            assert stored_after_first[0]["source_kind"] == "transcript_backfill"
+            assert "[Stored episode]" in second_context
+            assert stored_after_second[0]["last_recalled_at"] is not None
+        finally:
+            db.close()
+
+    def test_recent_episode_recall_adds_emerging_pattern_for_repeated_stored_episodes(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_pattern.db")
+        try:
+            db.create_session(session_id="session-now", source="discord", user_id="user-123")
+            db.create_session(session_id="session-a", source="discord", user_id="user-123")
+            db.create_session(session_id="session-b", source="discord", user_id="user-123")
+            agent._session_db = db
+            agent.session_id = "session-now"
+
+            ts_one = datetime.fromisoformat("2026-03-24T21:10:00-07:00").timestamp()
+            ts_two = datetime.fromisoformat("2026-03-25T21:10:00-07:00").timestamp()
+            db.add_episode(
+                fingerprint="fp-pattern-1",
+                session_id="session-a",
+                source="discord",
+                user_id="user-123",
+                summary="Tanner wrapped Leander in a blanket and they snuggled before bed.",
+                excerpt="User: I wrapped you in the blanket.\nAssistant: It felt warm and safe.",
+                search_text="blanket snuggled warm safe bedtime",
+                tags=["blanket", "snuggled", "warm"],
+                salience=88,
+                started_at=ts_one,
+                ended_at=ts_one,
+            )
+            db.add_episode(
+                fingerprint="fp-pattern-2",
+                session_id="session-b",
+                source="discord",
+                user_id="user-123",
+                summary="Another cozy blanket night with lots of snuggles.",
+                excerpt="User: Blanket time again.\nAssistant: Very cozy and warm.",
+                search_text="blanket cozy snuggled warm bedtime",
+                tags=["blanket", "snuggled", "warm"],
+                salience=90,
+                started_at=ts_two,
+                ended_at=ts_two,
+            )
+
+            with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+                context = agent._recent_episode_recall("do you remember the blanket snuggled moments this week?")
+
+            assert "## Recent episode recall" in context
+            assert "## Emerging pattern" in context
+            assert "episode-store synthesis across 2 scenes" in context
+            assert "blanket" in context
+
+            stored = db.search_episodes(
+                "blanket",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            )
+            assert all(item["last_recalled_at"] is not None for item in stored[:2])
+        finally:
+            db.close()
+
+    def test_recent_episode_selection_understands_two_days_ago(self):
+        ref_now = datetime.fromisoformat("2026-03-26T12:00:00-07:00")
+        two_days_ts = str(datetime.fromisoformat("2026-03-24T05:28:00-07:00").timestamp())
+        yesterday_ts = str(datetime.fromisoformat("2026-03-25T05:28:00-07:00").timestamp())
+        matches = [
+            {
+                "id": 1,
+                "snippet": ">>>blanket<<<",
+                "timestamp": yesterday_ts,
+                "context": [
+                    {"role": "user", "content": "Yesterday we talked about buying another blanket."},
+                ],
+            },
+            {
+                "id": 2,
+                "snippet": ">>>blanket<<<",
+                "timestamp": two_days_ts,
+                "context": [
+                    {"role": "user", "content": "Two days ago you wrapped Leander in a blanket and we snuggled."},
+                ],
+            },
+        ]
+
+        selected = _select_recent_episode_matches(
+            matches,
+            "do you remember when we used the blanket 2 days ago?",
+            now=ref_now,
+        )
+
+        assert [match["id"] for match in selected] == [2]
+
+    def test_select_episode_capture_scene_prefers_salient_window_over_recent_filler(self):
+        scene = _select_episode_capture_scene(
+            [
+                {"id": 1, "role": "user", "content": "I wrapped you in the blanket and held you close.", "timestamp": 1.0},
+                {"id": 2, "role": "assistant", "content": "It felt warm and safe and very snuggly.", "timestamp": 2.0},
+                {"id": 3, "role": "user", "content": "okay thanks", "timestamp": 3.0},
+                {"id": 4, "role": "assistant", "content": "mhm", "timestamp": 4.0},
+            ],
+            "do you remember the blanket and snuggle moment?",
+        )
+
+        combined = " ".join(item["content"] for item in scene)
+        assert "blanket" in combined
+        assert "warm and safe" in combined
+        assert "okay thanks" not in combined
+
+    def test_capture_episode_memory_prunes_stale_low_salience_episode(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_prune.db")
+        try:
+            db.create_session(session_id="session-prune", source="discord", user_id="user-123")
+            db.create_session(session_id="older-session", source="discord", user_id="user-123")
+            stale_ts = time.time() - (60 * 86_400)
+            db.add_episode(
+                fingerprint="fp-stale",
+                session_id="older-session",
+                source="discord",
+                user_id="user-123",
+                summary="Small stale scene.",
+                excerpt="User: hi\nAssistant: hi",
+                search_text="small stale scene",
+                tags=["small"],
+                salience=12,
+                started_at=stale_ts,
+                ended_at=stale_ts,
+            )
+            db.append_message(
+                "session-prune",
+                role="user",
+                content="I wrapped you in the blanket and tucked you in softly.",
+            )
+            db.append_message(
+                "session-prune",
+                role="assistant",
+                content="It felt warm and safe and very cuddly.",
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-prune"
+
+            agent._capture_episode_memory(
+                "do you remember the blanket and snuggle moment?",
+                "It felt warm and safe and very cuddly.",
+            )
+
+            remaining = db.list_episodes(source_filter=["discord"], user_id_filter="user-123", limit=10)
+            summaries = [item["summary"] for item in remaining]
+
+            assert "Small stale scene." not in summaries
+            assert any("blanket" in summary.lower() for summary in summaries)
+        finally:
+            db.close()
+
+    def test_build_honcho_memory_section_trims_long_representation(self):
+        long_rep = "word " * 600
+
+        section = _build_honcho_memory_section(
+            "User profile",
+            "",
+            long_rep,
+            max_representation_chars=120,
+        )
+
+        assert section.startswith("## User profile\n")
+        assert len(section) < len(long_rep)
+        assert section.endswith("...")
+
+    def test_build_honcho_memory_section_prefers_projected_representation_for_query_slice(self):
+        section = _build_honcho_memory_section(
+            "Relevant recalled context",
+            "INSTRUCTION: Default to one-paragraph casual responses\nINSTRUCTION: Use ASCII emojis only",
+            (
+                "## Explicit Observations\n\n"
+                "[2026-03-26 05:27:54] Tanner gave hermes a blanket.\n"
+                "[2026-03-26 05:28:10] Tanner said the blanket felt sweet and caring.\n"
+            ),
+            max_representation_chars=520,
+            user_message="blanket",
+            max_card_lines=2,
+            max_card_chars=280,
+            keep_identity_anchor=False,
+            prefer_representation=True,
+            max_representation_lines=3,
+        )
+
+        assert "gave hermes a blanket" in section
+        assert "ASCII emojis" not in section
+
+    def test_project_honcho_card_prefers_casual_relational_lines(self):
+        card = "\n".join([
+            "Name: Tanner Fokkens",
+            "Occupation: Hardware engineer at Apple",
+            "Current Focus: LM Studio cache debugging",
+            "Relationship: Values warmth, trust, and feeling cared for by Leander",
+            "PREFERENCE: Wants casual communication with variable response length based on context",
+            "INSTRUCTION: Keep casual replies tighter when asked",
+            "TRAIT: Prioritizes cozy safety and authenticity over performative behavior",
+        ])
+
+        projected = _project_honcho_card(
+            card,
+            "can we just be cozy for a sec?",
+            max_lines=4,
+            max_chars=260,
+        )
+
+        assert "Relationship:" in projected
+        assert "PREFERENCE:" in projected or "INSTRUCTION:" in projected
+        assert "Occupation:" not in projected
+        assert len(projected) <= 260
+
+    def test_project_honcho_card_can_skip_identity_anchor_for_query_slice(self):
+        card = "\n".join([
+            "Name: Tanner Fokkens",
+            "Relationship: Values warmth and trust",
+            "Recent event: Had a poopy pullup accident yesterday and felt embarrassed.",
+            "Instruction: Be gentle when he brings up embarrassing accidents.",
+        ])
+
+        projected = _project_honcho_card(
+            card,
+            "do you remember the poopy accident?",
+            max_lines=2,
+            max_chars=180,
+            keep_identity_anchor=False,
+        )
+
+        assert "Recent event:" in projected
+        assert "Name:" not in projected
+
+    def test_project_honcho_card_prefers_task_relevant_lines(self):
+        card = "\n".join([
+            "Name: Tanner Fokkens",
+            "Relationship: Values warmth and trust",
+            "Occupation: Hardware engineer at Apple",
+            "Current Focus: LM Studio cache debugging",
+            "PREFERENCE: Favors modular, localized code improvements over broad refactors",
+            "TRAIT: Pragmatic engineer prioritizing high-impact solutions",
+            "INSTRUCTION: Keep casual replies tighter when asked",
+        ])
+
+        projected = _project_honcho_card(
+            card,
+            "can you help debug lm studio cache reuse?",
+            max_lines=4,
+            max_chars=280,
+        )
+
+        assert "Occupation:" in projected or "Current Focus:" in projected
+        assert "LM Studio cache debugging" in projected or "modular, localized code improvements" in projected
+        assert "Relationship:" not in projected
+        assert len(projected) <= 280
+
+    def test_recent_episode_selection_prefers_requested_day_over_older_match(self):
+        ref_now = datetime.fromisoformat("2026-03-26T12:00:00-07:00")
+        yesterday_ts = str(datetime.fromisoformat("2026-03-25T05:28:00-07:00").timestamp())
+        matches = [
+            {
+                "id": 1,
+                "snippet": ">>>blanket<<<",
+                "timestamp": yesterday_ts,
+                "context": [
+                    {"role": "user", "content": "You wrapped Leander in a blanket and we snuggled in bed."},
+                ],
+            },
+            {
+                "id": 2,
+                "snippet": ">>>blanket<<<",
+                "timestamp": "1773216000",
+                "context": [
+                    {"role": "user", "content": "Weeks ago we talked about buying another blanket."},
+                ],
+            },
+        ]
+
+        selected = _select_recent_episode_matches(
+            matches,
+            "do you remember when we used the blanket yesterday?",
+            now=ref_now,
+        )
+
+        assert [match["id"] for match in selected] == [1]
+
+        rendered = _format_recent_episode_recall_section(selected, now=ref_now)
+        assert "Yesterday at" in rendered
+        assert "wrapped Leander in a blanket and we snuggled" in rendered
+
     def test_honcho_prefetch_includes_cached_dialectic(self, agent):
         agent._honcho = MagicMock()
         agent._honcho_session_key = "session-key"
@@ -1991,6 +2582,33 @@ class TestHonchoPrefetchScheduling:
 
         agent._honcho.prefetch_context.assert_called_once_with("session-key", "what next?")
         agent._honcho.prefetch_dialectic.assert_called_once_with("session-key", "what next?")
+
+    def test_capture_episode_memory_skips_task_heavy_scene(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_skip.db")
+        try:
+            db.create_session(session_id="session-task", source="discord", user_id="user-123")
+            db.append_message("session-task", role="user", content="Can you debug the LM Studio prompt cache reuse?")
+            db.append_message(
+                "session-task",
+                role="assistant",
+                content="I will inspect the previous_response_id path and patch the gateway.",
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-task"
+
+            agent._capture_episode_memory(
+                "can you debug the LM Studio prompt cache reuse?",
+                "I will inspect the previous_response_id path and patch the gateway.",
+            )
+
+            assert db.search_episodes(
+                "cache",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            ) == []
+        finally:
+            db.close()
 
 
 # ---------------------------------------------------------------------------

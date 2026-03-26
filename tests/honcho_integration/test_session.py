@@ -1,6 +1,7 @@
 """Tests for honcho_integration/session.py — HonchoSession and helpers."""
 
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from honcho_integration.session import (
@@ -187,3 +188,73 @@ class TestManagerCacheOps:
         assert keys == {"k1", "k2"}
         s1_info = next(s for s in sessions if s["key"] == "k1")
         assert s1_info["message_count"] == 1
+
+
+class TestPrefetchContext:
+    def test_skips_ai_context_fetch_when_disabled(self):
+        mgr = HonchoSessionManager(
+            config=SimpleNamespace(
+                write_frequency="async",
+                dialectic_reasoning_level="low",
+                dialectic_max_chars=600,
+                include_ai_context=False,
+            )
+        )
+        session = HonchoSession(
+            key="test",
+            user_peer_id="user",
+            assistant_peer_id="leander",
+            honcho_session_id="honcho-session",
+        )
+        mgr._cache["test"] = session
+        honcho_session = MagicMock()
+        honcho_session.context.return_value = SimpleNamespace(
+            peer_representation="Prefers concise answers",
+            peer_card=["User likes small context windows"],
+        )
+        mgr._sessions_cache["honcho-session"] = honcho_session
+
+        result = mgr.get_prefetch_context("test", user_message="keep it short")
+
+        assert result == {
+            "representation": "Prefers concise answers",
+            "card": "User likes small context windows",
+        }
+        honcho_session.context.assert_called_once()
+
+    def test_get_query_context_uses_search_query(self):
+        mgr = HonchoSessionManager(
+            config=SimpleNamespace(
+                write_frequency="async",
+                dialectic_reasoning_level="low",
+                dialectic_max_chars=600,
+                include_ai_context=False,
+            )
+        )
+        session = HonchoSession(
+            key="test",
+            user_peer_id="user",
+            assistant_peer_id="leander",
+            honcho_session_id="honcho-session",
+        )
+        mgr._cache["test"] = session
+        honcho_session = MagicMock()
+        honcho_session.context.return_value = SimpleNamespace(
+            peer_representation="Recent memory about a poopy pullup accident.",
+            peer_card=["Recent event: Had a poopy pullup accident yesterday."],
+        )
+        mgr._sessions_cache["honcho-session"] = honcho_session
+
+        result = mgr.get_query_context("test", "do you remember the poopy accident?")
+
+        assert result == {
+            "representation": "Recent memory about a poopy pullup accident.",
+            "card": "Recent event: Had a poopy pullup accident yesterday.",
+        }
+        honcho_session.context.assert_called_once_with(
+            summary=False,
+            tokens=320,
+            peer_target="user",
+            peer_perspective="leander",
+            search_query="do you remember the poopy accident?",
+        )
