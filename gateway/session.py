@@ -937,7 +937,30 @@ class SessionStore:
 
     def load_transcript(self, session_id: str) -> List[Dict[str, Any]]:
         """Load all messages from a session's transcript."""
-        # Try SQLite first
+        # Prefer the legacy JSONL transcript for conversation replay because it
+        # preserves the full message dicts (assistant finish_reason, reasoning,
+        # codex items, etc.). The SQLite view intentionally flattens messages
+        # for search/listing and can drop fields needed to continue stateful
+        # Responses chains after a gateway restart.
+        transcript_path = self.get_transcript_path(session_id)
+
+        if transcript_path.exists():
+            messages = []
+            with open(transcript_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            messages.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            logger.warning(
+                                "Skipping corrupt line in transcript %s: %s",
+                                session_id, line[:120],
+                            )
+            if messages:
+                return messages
+
+        # Fall back to SQLite if the JSONL transcript is missing or empty.
         if self._db:
             try:
                 messages = self._db.get_messages_as_conversation(session_id)
@@ -945,27 +968,8 @@ class SessionStore:
                     return messages
             except Exception as e:
                 logger.debug("Could not load messages from DB: %s", e)
-        
-        # Fall back to legacy JSONL
-        transcript_path = self.get_transcript_path(session_id)
-        
-        if not transcript_path.exists():
-            return []
-        
-        messages = []
-        with open(transcript_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        messages.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        logger.warning(
-                            "Skipping corrupt line in transcript %s: %s",
-                            session_id, line[:120],
-                        )
-        
-        return messages
+
+        return []
 
 
 def build_session_context(

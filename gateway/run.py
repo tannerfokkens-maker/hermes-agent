@@ -4835,6 +4835,25 @@ class GatewayRunner:
             with _lock:
                 self._agent_cache.pop(session_key, None)
 
+    @staticmethod
+    def _should_preserve_cached_fallback_agent(agent: Any) -> bool:
+        """Keep local stateful fallback agents cached across turns.
+
+        Local `/v1/responses` backends rely on the same in-memory AIAgent
+        instance to retain `previous_response_id`. If we evict that agent
+        after every fallback turn, the next request can only rely on prompt
+        prefix similarity instead of true delta follow-ups.
+        """
+        if agent is None or not bool(getattr(agent, "_fallback_activated", False)):
+            return False
+        uses_stateful_local_responses = getattr(agent, "_uses_stateful_local_responses", None)
+        if not callable(uses_stateful_local_responses):
+            return False
+        try:
+            return bool(uses_stateful_local_responses())
+        except Exception:
+            return False
+
     async def _run_agent(
         self,
         message: str,
@@ -5271,13 +5290,20 @@ class GatewayRunner:
                 if role == "system":
                     continue
                 
+                # Preserve assistant messages verbatim (minus timestamps) so
+                # stateful Responses backends can compare the rebuilt raw
+                # history to the previously committed assistant turn. Reducing
+                # plain assistant messages to {role, content} drops metadata
+                # like finish_reason/reasoning and breaks previous_response_id
+                # continuation in cached gateway sessions.
+                has_assistant_metadata = role == "assistant"
                 # Rich agent messages (tool_calls, tool results) must be passed
                 # through intact so the API sees valid assistant→tool sequences
                 has_tool_calls = "tool_calls" in msg
                 has_tool_call_id = "tool_call_id" in msg
                 is_tool_message = role == "tool"
                 
-                if has_tool_calls or has_tool_call_id or is_tool_message:
+                if has_assistant_metadata or has_tool_calls or has_tool_call_id or is_tool_message:
                     clean_msg = {k: v for k, v in msg.items() if k != "timestamp"}
                     agent_history.append(clean_msg)
                 else:
@@ -5486,9 +5512,16 @@ class GatewayRunner:
                 if _agent.model != _cfg_model:
                     self._effective_model = _agent.model
                     self._effective_provider = getattr(_agent, 'provider', None)
-                    # Fallback activated — evict cached agent so the next
-                    # message starts fresh and retries the primary model.
-                    self._evict_cached_agent(session_key)
+                    if self._should_preserve_cached_fallback_agent(_agent):
+                        logger.debug(
+                            "Preserving cached fallback agent for session %s "
+                            "to retain local Responses state",
+                            session_key,
+                        )
+                    else:
+                        # Non-stateful fallbacks still start fresh next turn so
+                        # the primary model can be retried automatically.
+                        self._evict_cached_agent(session_key)
                 else:
                     # Primary model worked — clear any stale fallback state
                     self._effective_model = None

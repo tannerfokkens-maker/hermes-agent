@@ -386,6 +386,58 @@ class TestLoadTranscriptCorruptLines:
         assert messages[1]["content"] == "b"
 
 
+class TestLoadTranscriptSourcePreference:
+    """JSONL should win for conversation replay when it has richer messages."""
+
+    @pytest.fixture()
+    def store(self, tmp_path):
+        config = GatewayConfig()
+        with patch("gateway.session.SessionStore._ensure_loaded"):
+            s = SessionStore(sessions_dir=tmp_path, config=config)
+        s._loaded = True
+        s._db = MagicMock()
+        return s
+
+    def test_prefers_jsonl_over_flattened_sqlite(self, store):
+        session_id = "rich_jsonl_session"
+        transcript_path = store.get_transcript_path(session_id)
+        transcript_path.parent.mkdir(parents=True, exist_ok=True)
+
+        rich_messages = [
+            {"role": "user", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": "hi",
+                "finish_reason": "stop",
+                "reasoning": None,
+            },
+        ]
+        with open(transcript_path, "w", encoding="utf-8") as f:
+            for msg in rich_messages:
+                f.write(json.dumps(msg) + "\n")
+
+        store._db.get_messages_as_conversation.return_value = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+        ]
+
+        loaded = store.load_transcript(session_id)
+
+        assert loaded == rich_messages
+
+    def test_falls_back_to_sqlite_when_jsonl_missing(self, store):
+        session_id = "sqlite_only_session"
+        sqlite_messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+        ]
+        store._db.get_messages_as_conversation.return_value = sqlite_messages
+
+        loaded = store.load_transcript(session_id)
+
+        assert loaded == sqlite_messages
+
+
 class TestWhatsAppDMSessionKeyConsistency:
     """Regression: all session-key construction must go through build_session_key
     so DMs are isolated by chat_id across platforms."""
