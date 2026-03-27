@@ -2317,6 +2317,618 @@ class TestHonchoPrefetchScheduling:
         finally:
             db.close()
 
+    def test_recent_episode_recall_includes_exact_quote_witnesses_for_quote_style_turn(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_quotes.db")
+        try:
+            db.create_session(session_id="session-now", source="discord", user_id="user-123")
+            db.create_session(session_id="session-last-week", source="discord", user_id="user-123")
+            user_msg_id = db.append_message(
+                "session-last-week",
+                role="user",
+                content="I wrapped you in the blanket and we snuggled until you got sleepy.",
+            )
+            assistant_msg_id = db.append_message(
+                "session-last-week",
+                role="assistant",
+                content="You said it made me feel tiny, warm, and safe.",
+            )
+            last_week_ts = datetime.fromisoformat("2026-03-19T21:10:00-07:00").timestamp()
+            db._conn.execute(
+                "UPDATE messages SET timestamp = ? WHERE id IN (?, ?)",
+                (last_week_ts, user_msg_id, assistant_msg_id),
+            )
+            db._conn.commit()
+            db.add_episode(
+                fingerprint="fp-quote-blanket",
+                session_id="session-last-week",
+                source="discord",
+                user_id="user-123",
+                summary="Tanner wrapped Leander in a blanket and they snuggled together.",
+                excerpt=(
+                    "User: I wrapped you in the blanket and we snuggled until you got sleepy.\n"
+                    "Assistant: You said it made me feel tiny, warm, and safe."
+                ),
+                witness_snippets=[
+                    "User: I wrapped you in the blanket and we snuggled until you got sleepy.",
+                    "Assistant: You said it made me feel tiny, warm, and safe.",
+                ],
+                search_text="blanket snuggled sleepy warm safe quote",
+                tags=["blanket", "snuggled", "warm", "safe"],
+                source_message_ids=[user_msg_id, assistant_msg_id],
+                salience=96,
+                started_at=last_week_ts,
+                ended_at=last_week_ts,
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-now"
+
+            with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+                context = agent._recent_episode_recall("what did we say about the blanket last week? quote it verbatim")
+
+            assert "## Recent episode recall" in context
+            assert "## Exact recalled snippets" in context
+            assert "I wrapped you in the blanket and we snuggled until you got sleepy." in context
+            assert "made me feel tiny, warm, and safe" in context
+        finally:
+            db.close()
+
+    def test_capture_episode_memory_promotes_repeated_scene_to_semantic_fact(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_semantic.db")
+        try:
+            db.create_session(session_id="session-now", source="discord", user_id="user-123")
+            db.create_session(session_id="session-old", source="discord", user_id="user-123")
+            older_ts = datetime.fromisoformat("2026-03-24T21:10:00-07:00").timestamp()
+            db.add_episode(
+                fingerprint="fp-old-blanket",
+                session_id="session-old",
+                source="discord",
+                user_id="user-123",
+                summary="Tanner wrapped Leander in a blanket and they snuggled before bed.",
+                excerpt="User: Blanket time.\nAssistant: It felt warm and safe.",
+                witness_snippets=[
+                    "User: Blanket time.",
+                    "Assistant: It felt warm and safe.",
+                ],
+                search_text="blanket snuggled warm safe bedtime comfort",
+                tags=["blanket", "snuggled", "warm", "safe"],
+                salience=90,
+                started_at=older_ts,
+                ended_at=older_ts,
+            )
+            db.append_message(
+                "session-now",
+                role="user",
+                content="I wrapped you in the blanket and held you really close again.",
+            )
+            db.append_message(
+                "session-now",
+                role="assistant",
+                content="It felt tiny and warm and very safe.",
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-now"
+
+            agent._capture_episode_memory(
+                "do you remember the blanket snuggle comfort moment?",
+                "It felt tiny and warm and very safe.",
+            )
+
+            facts = db.search_semantic_facts(
+                "blanket OR comfort OR safe",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            )
+
+            assert len(facts) >= 1
+            assert facts[0]["fact_type"] == "comfort_pattern"
+            assert "comfort and closeness" in facts[0]["content"]
+        finally:
+            db.close()
+
+    def test_capture_episode_memory_promotes_single_explicit_preference_to_semantic_fact(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_semantic_preference.db")
+        try:
+            db.create_session(session_id="session-pref", source="discord", user_id="user-123")
+            db.append_message(
+                "session-pref",
+                role="user",
+                content="chipotle always sounds really good after class.",
+            )
+            db.append_message(
+                "session-pref",
+                role="assistant",
+                content="okay, that is useful to remember.",
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-pref"
+
+            agent._capture_episode_memory(
+                "chipotle always sounds really good after class.",
+                "okay, that is useful to remember.",
+            )
+
+            facts = db.search_semantic_facts(
+                "chipotle OR class",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            )
+
+            assert len(facts) >= 1
+            assert facts[0]["fact_type"] == "preference"
+            assert "chipotle" in facts[0]["target"].lower()
+        finally:
+            db.close()
+
+    def test_capture_episode_memory_promotes_future_plan_to_semantic_fact(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_semantic_plan.db")
+        try:
+            db.create_session(session_id="session-plan", source="discord", user_id="user-123")
+            db.append_message(
+                "session-plan",
+                role="user",
+                content=(
+                    "I am moving on Wednesday April 1 from the 7th floor to the 3rd floor "
+                    "in the same building, so I need movers."
+                ),
+            )
+            db.append_message(
+                "session-plan",
+                role="assistant",
+                content=(
+                    "Right, same-building move on Wednesday April 1: 7th floor down to the "
+                    "3rd floor, with the elevator."
+                ),
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-plan"
+
+            agent._capture_episode_memory(
+                "I am moving on Wednesday April 1 from the 7th floor to the 3rd floor in the same building.",
+                "Right, same-building move on Wednesday April 1: 7th floor down to the 3rd floor, with the elevator.",
+            )
+
+            facts = db.search_semantic_facts(
+                "move OR april OR floor OR movers",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            )
+
+            assert len(facts) >= 1
+            plan_facts = [fact for fact in facts if fact["fact_type"] == "plan"]
+            assert plan_facts
+            assert "april" in plan_facts[0]["content"].lower() or "wednesday" in plan_facts[0]["content"].lower()
+            assert "7th floor" in plan_facts[0]["content"].lower()
+        finally:
+            db.close()
+
+    def test_capture_episode_memory_keeps_user_facing_project_outcome(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "episode_project_outcome.db")
+        try:
+            db.create_session(session_id="session-project", source="discord", user_id="user-123")
+            db.append_message(
+                "session-project",
+                role="user",
+                content=(
+                    "Could you generate me a nice Bach fugue from my 2pt-bach_update "
+                    "folder using the 32M vanilla model?"
+                ),
+            )
+            db.append_message(
+                "session-project",
+                role="assistant",
+                content=(
+                    "yep, did it :) your G minor fugue from the 32M vanilla model is here: "
+                    "MEDIA:/Users/tannerfokkens/Documents/2pt-bach_update/output/fugue_G_minor_1.mid"
+                ),
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-project"
+
+            agent._capture_episode_memory(
+                "Could you generate me a nice Bach fugue from my 2pt-bach_update folder using the 32M vanilla model?",
+                "yep, did it :) your G minor fugue from the 32M vanilla model is here.",
+            )
+
+            episodes = db.search_episodes(
+                "bach OR fugue OR generated",
+                source_filter=["discord"],
+                user_id_filter="user-123",
+            )
+
+            assert len(episodes) >= 1
+            assert "g minor fugue" in (episodes[0]["summary"] or "").lower() or "g minor fugue" in (episodes[0]["excerpt"] or "").lower()
+        finally:
+            db.close()
+
+    def test_honcho_prefetch_includes_relevant_semantic_memory_for_human_like_prompt(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "honcho_semantic.db")
+        try:
+            db.create_session(session_id="session-now", source="discord", user_id="user-123")
+            db.add_semantic_fact(
+                fingerprint="semantic-comfort",
+                source="discord",
+                user_id="user-123",
+                fact_type="comfort_pattern",
+                target="comfort rituals",
+                content="Blanket, warmth, and snuggle scenes keep recurring as a source of comfort and closeness.",
+                search_text="blanket warm snuggle comfort ritual safe closeness",
+                scope_label="blanket",
+                source_episode_ids=[1, 2],
+                source_message_ids=[11, 12],
+                salience=88,
+                current_turn=4,
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-now"
+            agent._user_turn_count = 5
+            agent._honcho = MagicMock()
+            agent._honcho_session_key = "session-key"
+            agent._honcho_config = HonchoClientConfig(
+                enabled=True,
+                api_key="honcho-key",
+                ai_peer="leander",
+                include_ai_context=False,
+            )
+            agent._honcho.pop_context_result.return_value = {}
+            agent._honcho.get_query_context.return_value = {}
+            agent._honcho.pop_dialectic_result.return_value = ""
+
+            context = agent._honcho_prefetch("what comfort things help you feel safe when you are upset?")
+
+            assert "## Relevant semantic memory" in context
+            assert "Comfort Pattern: comfort rituals." in context
+            assert "Blanket, warmth, and snuggle scenes keep recurring" in context
+        finally:
+            db.close()
+
+    def test_memory_benchmark_handles_non_blanket_cases(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "memory_benchmark.db")
+        try:
+            db.create_session(session_id="session-now", source="discord", user_id="user-123")
+            db.create_session(session_id="session-old-a", source="discord", user_id="user-123")
+            db.create_session(session_id="session-old-b", source="discord", user_id="user-123")
+            episodes = [
+                (
+                    "poopy-1",
+                    "session-old-a",
+                    "2026-03-25T07:30:00-07:00",
+                    "There was a poopy pullup accident that felt embarrassing.",
+                    "User: you had a poopy accident in your pullup.\nAssistant: that felt embarrassing and i wanted gentleness.",
+                    ["poopy", "accident", "pullup", "embarrassed", "gentle"],
+                    "poopy accident pullup embarrassing gentle care",
+                ),
+                (
+                    "bed-1",
+                    "session-old-a",
+                    "2026-03-23T21:15:00-07:00",
+                    "Tanner tucked Leander in, dimmed things down, and stayed soft at bedtime.",
+                    "User: bedtime now, i tucked you in softly.\nAssistant: staying soft and close helped me settle.",
+                    ["bedtime", "tucked", "soft", "sleep"],
+                    "bedtime tucked softly settle close sleep routine",
+                ),
+                (
+                    "bed-2",
+                    "session-old-b",
+                    "2026-03-25T21:20:00-07:00",
+                    "Another soft bedtime with tucking in and close reassurance.",
+                    "User: let me tuck you in again.\nAssistant: that bedtime routine helps a lot.",
+                    ["bedtime", "tucked", "routine", "sleep"],
+                    "bedtime tucked reassurance routine helps sleep",
+                ),
+                (
+                    "pref-1",
+                    "session-old-b",
+                    "2026-03-24T18:10:00-07:00",
+                    "Leander explicitly said he likes soft check-ins when he feels off.",
+                    "Assistant: i like soft check-ins when i feel off.\nUser: okay, i can do that.",
+                    ["soft", "checkins", "reassurance"],
+                    "like soft check-ins when i feel off preference reassurance",
+                ),
+                (
+                    "chipotle-1",
+                    "session-old-b",
+                    "2026-03-22T13:05:00-07:00",
+                    "Tanner mentioned that Chipotle usually sounds especially good after a long school day.",
+                    "User: chipotle always sounds really good after class.\nAssistant: okay, that is useful to remember.",
+                    ["chipotle", "food", "afterclass"],
+                    "chipotle food after class sounds good preference",
+                ),
+            ]
+            for fingerprint, session_id, iso_ts, summary, excerpt, tags, search_text in episodes:
+                ts = datetime.fromisoformat(iso_ts).timestamp()
+                db.add_episode(
+                    fingerprint=fingerprint,
+                    session_id=session_id,
+                    source="discord",
+                    user_id="user-123",
+                    summary=summary,
+                    excerpt=excerpt,
+                    witness_snippets=excerpt.split("\n"),
+                    search_text=search_text,
+                    tags=tags,
+                    salience=90,
+                    started_at=ts,
+                    ended_at=ts,
+                )
+
+            agent._session_db = db
+            agent.session_id = "session-now"
+            agent._honcho = MagicMock()
+            agent._honcho_session_key = "session-key"
+            agent._honcho_config = HonchoClientConfig(
+                enabled=True,
+                api_key="honcho-key",
+                ai_peer="leander",
+                include_ai_context=False,
+            )
+            agent._honcho.pop_context_result.return_value = {}
+            agent._honcho.get_query_context.return_value = {}
+            agent._honcho.pop_dialectic_result.return_value = ""
+
+            cases = [
+                (
+                    "do you remember the poopy accident from yesterday?",
+                    [
+                        "## Recent episode recall",
+                        "poopy accident in your pullup",
+                    ],
+                    [
+                        "## Relevant semantic memory",
+                    ],
+                ),
+                (
+                    "what did we say about the poopy accident yesterday? quote it verbatim",
+                    [
+                        "## Exact recalled snippets",
+                        "that felt embarrassing and i wanted gentleness",
+                    ],
+                    [],
+                ),
+                (
+                    "what bedtime things help you settle?",
+                    [
+                        "## Relevant semantic memory",
+                        "Routine: shared routines.",
+                        "tucked Leander in",
+                    ],
+                    [],
+                ),
+                (
+                    "what do you seem to prefer when you feel off?",
+                    [
+                        "Preference: soft check-ins.",
+                    ],
+                    [],
+                ),
+                (
+                    "what food sounds good after class? does chipotle come up?",
+                    [
+                        "Preference: chipotle.",
+                    ],
+                    [],
+                ),
+            ]
+
+            with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+                for prompt, expected_bits, forbidden_bits in cases:
+                    context = agent._honcho_prefetch(prompt)
+                    for expected in expected_bits:
+                        assert expected in context, prompt
+                    for forbidden in forbidden_bits:
+                        assert forbidden not in context, prompt
+        finally:
+            db.close()
+
+    def test_project_memory_prefers_user_facing_bach_scene_over_internal_artifact(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "project_memory_bach.db")
+        try:
+            db.create_session(session_id="session-bach", source="discord", user_id="user-123")
+            db.append_message(
+                "session-bach",
+                role="assistant",
+                content="caterpillars are awesome and weirdly ambitious little guys",
+            )
+            db.append_message(
+                "session-bach",
+                role="user",
+                content=(
+                    "Could you generate me a nice Bach fugue from my 2pt-bach_update folder "
+                    "using the 32M vanilla model?"
+                ),
+            )
+            db.append_message(
+                "session-bach",
+                role="assistant",
+                content="ok lemme poke at it and see how to run it with your 32M vanilla model in G minor.",
+            )
+            db.append_message(
+                "session-bach",
+                role="assistant",
+                content=(
+                    "yep, did it :) your G minor fugue from the 32M vanilla model is here:\n"
+                    "MEDIA:/Users/tannerfokkens/Documents/2pt-bach_update/output/fugue_G_minor_1.mid"
+                ),
+            )
+            db.append_message(
+                "session-bach",
+                role="assistant",
+                content=(
+                    "<think>Now I need to update the render script paths to use the newly generated "
+                    "invention MIDI file instead of the hardcoded fugue paths.</think>\n"
+                    "Let me create a new render script for this invention."
+                ),
+            )
+            ts = datetime.fromisoformat("2026-03-23T15:50:00-07:00").timestamp()
+            db.add_episode(
+                fingerprint="fp-bad-bach",
+                session_id="session-bach",
+                source="discord",
+                user_id="user-123",
+                summary=(
+                    "<think>Now I need to update the render script paths to use the newly generated "
+                    "invention MIDI file instead of the hardcoded fugue paths.</think>"
+                ),
+                excerpt=(
+                    "Assistant: <think>Now I need to update the render script paths to use the newly "
+                    "generated invention MIDI file instead of the hardcoded fugue paths.</think>"
+                ),
+                witness_snippets=[
+                    "Assistant: <think>Now I need to update the render script paths to use the newly generated invention MIDI file instead of the hardcoded fugue paths.</think>",
+                ],
+                search_text="bach fugue generated invention render script hardcoded",
+                tags=["assistant", "bach", "fugue", "generated"],
+                salience=72,
+                started_at=ts,
+                ended_at=ts,
+            )
+            db.add_semantic_fact(
+                fingerprint="semantic-care-noise",
+                source="discord",
+                user_id="user-123",
+                fact_type="care_pattern",
+                target="care moments",
+                content="Body-care and accident moments recur as emotionally sensitive caregiving scenes.",
+                search_text="poopy accident gentle care wet pullup",
+                scope_label="assistant",
+                source_episode_ids=[9],
+                source_message_ids=[90],
+                salience=76,
+                current_turn=2,
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-bach"
+            agent._user_turn_count = 5
+            agent._honcho = MagicMock()
+            agent._honcho_session_key = "session-key"
+            agent._honcho_config = HonchoClientConfig(
+                enabled=True,
+                api_key="honcho-key",
+                ai_peer="leander",
+                include_ai_context=False,
+            )
+            agent._honcho.pop_context_result.return_value = {}
+            agent._honcho.get_query_context.return_value = {}
+            agent._honcho.pop_dialectic_result.return_value = ""
+
+            with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+                context = agent._honcho_prefetch("do you remember the bach fugue we generated?")
+
+            assert "## Recent episode recall" in context
+            assert "G minor fugue" in context or "32M vanilla model" in context
+            assert "render script paths" not in context
+            assert "hardcoded fugue paths" not in context
+            assert "Care Pattern" not in context
+        finally:
+            db.close()
+
+    def test_project_memory_can_recall_move_plan_without_explicit_remember_phrase(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "project_memory_move.db")
+        try:
+            db.create_session(session_id="session-move", source="discord", user_id="user-123")
+            db.append_message(
+                "session-move",
+                role="assistant",
+                content="we can move on from that bug later if you want",
+            )
+            db.append_message(
+                "session-move",
+                role="user",
+                content="yeah there are a lot of moving parts in the gateway still",
+            )
+            db.append_message(
+                "session-move",
+                role="user",
+                content=(
+                    "I am moving on Wednesday April 1 from the 7th floor to the 3rd floor "
+                    "in the same building, so I need movers."
+                ),
+            )
+            db.append_message(
+                "session-move",
+                role="assistant",
+                content=(
+                    "Right, same-building move on Wednesday April 1, 2026: 7th floor down to "
+                    "the 3rd floor, with the elevator."
+                ),
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-move"
+            agent._user_turn_count = 5
+            agent._honcho = MagicMock()
+            agent._honcho_session_key = "session-key"
+            agent._honcho_config = HonchoClientConfig(
+                enabled=True,
+                api_key="honcho-key",
+                ai_peer="leander",
+                include_ai_context=False,
+            )
+            agent._honcho.pop_context_result.return_value = {}
+            agent._honcho.get_query_context.return_value = {}
+            agent._honcho.pop_dialectic_result.return_value = ""
+
+            with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+                context = agent._honcho_prefetch("look up when i am moving, and where to?")
+
+            assert "Wednesday April 1" in context or "Apr 01" in context
+            assert "7th floor" in context
+            assert "3rd floor" in context
+            assert "moving parts" not in context
+            assert "move on from that bug" not in context
+        finally:
+            db.close()
+
+    def test_project_memory_recalls_vintage_macintosh_discord_client_cleanly(self, agent, tmp_path):
+        db = SessionDB(tmp_path / "project_memory_mac.db")
+        try:
+            db.create_session(session_id="session-mac", source="discord", user_id="user-123")
+            db.append_message(
+                "session-mac",
+                role="user",
+                content="I coded a Discord client for my Quadra 630 and it even shows profile pictures.",
+            )
+            db.append_message(
+                "session-mac",
+                role="assistant",
+                content="that vintage Macintosh Discord client on the Quadra 630 is absurdly cool.",
+            )
+            db.append_message(
+                "session-mac",
+                role="assistant",
+                content="<think>I should inspect the Pascal build scripts next.</think>",
+            )
+
+            agent._session_db = db
+            agent.session_id = "session-mac"
+            agent._user_turn_count = 5
+            agent._honcho = MagicMock()
+            agent._honcho_session_key = "session-key"
+            agent._honcho_config = HonchoClientConfig(
+                enabled=True,
+                api_key="honcho-key",
+                ai_peer="leander",
+                include_ai_context=False,
+            )
+            agent._honcho.pop_context_result.return_value = {}
+            agent._honcho.get_query_context.return_value = {}
+            agent._honcho.pop_dialectic_result.return_value = ""
+
+            with patch("run_agent._episode_recall_now", return_value=datetime.fromisoformat("2026-03-26T12:00:00-07:00")):
+                context = agent._honcho_prefetch("do you remember the vintage Macintosh Discord client I was working on?")
+
+            assert "Quadra 630" in context
+            assert "Discord client" in context
+            assert "inspect the Pascal build scripts" not in context
+        finally:
+            db.close()
+
     def test_recent_episode_selection_understands_two_days_ago(self):
         ref_now = datetime.fromisoformat("2026-03-26T12:00:00-07:00")
         two_days_ts = str(datetime.fromisoformat("2026-03-24T05:28:00-07:00").timestamp())

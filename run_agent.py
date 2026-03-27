@@ -507,6 +507,16 @@ _EPISODE_RECALL_TRIGGER_PHRASES = (
     "days ago",
     "weeks ago",
     "last week",
+    "what did i say",
+    "what did you say",
+    "what did we say",
+    "what did we talk about",
+    "what did we chat about",
+    "our convo",
+    "our conversation",
+    "quote it",
+    "verbatim",
+    "exact words",
 )
 _EPISODE_RECALL_EXCLUDE_PHRASES = (
     "remember to",
@@ -542,6 +552,17 @@ _EPISODE_RECALL_STOPWORDS = _HONCHO_CARD_STOPWORDS | {
     "the",
     "thing",
     "things",
+    "talked",
+    "quote",
+    "quoted",
+    "verbatim",
+    "exact",
+    "exactly",
+    "said",
+    "say",
+    "conversation",
+    "convo",
+    "chat",
     "today",
     "was",
     "were",
@@ -558,6 +579,137 @@ _EPISODE_WEEKDAY_MAP = {
     "saturday": 5,
     "sunday": 6,
 }
+_QUOTE_WITNESS_TRIGGER_PHRASES = (
+    "what did i say",
+    "what did you say",
+    "what did we say",
+    "what did we talk about",
+    "what did we chat about",
+    "our convo",
+    "our conversation",
+    "quote it",
+    "quote that",
+    "verbatim",
+    "exact words",
+    "exactly what",
+)
+_SEMANTIC_REFLECTIVE_TRIGGER_PHRASES = (
+    "what helps",
+    "what kind of",
+    "what kinds of",
+    "what do you seem to",
+    "what do i seem to",
+    "what tends to",
+    "what usually",
+    "what makes",
+    "what settles",
+    "what soothes",
+    "what comforts",
+    "what do you prefer",
+    "what do i prefer",
+    "what do you like",
+    "what patterns",
+)
+_SEMANTIC_COMFORT_HINTS = {
+    "blanket", "cozy", "comfort", "comforted", "cuddle", "cuddled",
+    "held", "holding", "hug", "hugged", "kiss", "kissed", "safe",
+    "snuggle", "snuggled", "soft", "warm", "wrapped",
+}
+_SEMANTIC_CARE_HINTS = {
+    "accident", "care", "cared", "dry", "embarrassed", "gentle", "poop",
+    "poopy", "pullup", "pullups", "wet",
+}
+_SEMANTIC_ROUTINE_HINTS = {
+    "bedtime", "dream", "goodnight", "morning", "nap", "napped",
+    "rest", "rested", "sleep", "sleeping", "tired", "tucked", "wake",
+}
+_SEMANTIC_GENERIC_QUERY_HINTS = {
+    "class", "come", "comfort", "feel", "food", "good", "help", "helps", "kind",
+    "kinds", "like", "off", "pattern", "patterns", "prefer", "preference",
+    "routine", "routines", "safe", "seem", "seems", "settle", "settles",
+    "especially", "sounded",
+    "sound", "sounds", "soothe", "soothes", "tend", "tends", "upset", "usually",
+    "what",
+}
+_SEMANTIC_NOISE_TAGS = {
+    "assistant", "user", "ask", "create", "file", "folder", "thing", "2pt",
+}
+_MEMORY_INTERNAL_ARTIFACT_STRONG_HINTS = (
+    "<think>",
+    "</think>",
+    "traceback",
+    "render script",
+    "hardcoded",
+    "exit_code",
+    "bytes_written",
+    "write_file",
+    "stack trace",
+    "tool call",
+)
+_MEMORY_INTERNAL_ARTIFACT_SOFT_HINTS = (
+    "/users/",
+    "uv run",
+    "cat ",
+    "sed ",
+    "ls ",
+    "todo",
+    "create file",
+    "patch",
+    "stdout",
+    "stderr",
+)
+_MEMORY_USER_FACING_HINTS = (
+    "here it is",
+    "is here",
+    "it's here",
+    "its here",
+    "did it",
+    "got it working",
+    "worked",
+    "ready at",
+    "working on",
+    "you asked",
+    "for you",
+    "your ",
+    "we generated",
+    "we made",
+    "i made",
+    "i built",
+    "i coded",
+    "i was working on",
+    "can you",
+    "could you",
+    "media:",
+)
+_LOW_SIGNAL_MEMORY_PHRASES = (
+    "ok thanks",
+    "okay thanks",
+    "thanks",
+    "mhm",
+    "uh huh",
+    "lol",
+    "hehe",
+)
+_MEMORY_EMOTION_HINTS = {
+    "afraid", "anxious", "ashamed", "comfort", "comforted", "embarrassed",
+    "excited", "gentle", "happy", "lonely", "proud", "safe", "sad", "scared",
+    "soothed", "upset", "warm",
+}
+_MEMORY_FUTURE_HINTS = (
+    "tomorrow",
+    "tonight",
+    "next week",
+    "next month",
+    "next year",
+    "later",
+    "soon",
+    "plan",
+    "planned",
+    "going to",
+    "need to",
+    "have to",
+    "will ",
+)
 
 
 def _honcho_query_tokens(text: str) -> set[str]:
@@ -597,6 +749,10 @@ def _should_probe_recent_episode_recall(user_message: str) -> bool:
         return True
     if "last week" in text or "this week" in text:
         return True
+    if re.search(r"\b(?:when|where)\s+am\s+i\b", text):
+        return True
+    if text.startswith("look up ") and ("where to" in text or "moving" in text):
+        return True
     if any(day_name in text for day_name in _EPISODE_WEEKDAY_MAP):
         return text.endswith("?") or text.startswith("what ") or text.startswith("did ")
     tokens = _honcho_query_tokens(text)
@@ -605,6 +761,368 @@ def _should_probe_recent_episode_recall(user_message: str) -> bool:
     if tokens & _HONCHO_TASK_KEYWORDS:
         return False
     return bool(tokens & _EPISODE_MEMORY_HINTS)
+
+
+def _should_request_exact_witnesses(user_message: str) -> bool:
+    """Detect turns that want exact phrasing rather than a paraphrased memory."""
+    text = (user_message or "").strip().lower()
+    if not text:
+        return False
+    return any(phrase in text for phrase in _QUOTE_WITNESS_TRIGGER_PHRASES)
+
+
+def _should_expand_semantic_context(user_message: str) -> bool:
+    """Detect broad reflective prompts that benefit from slightly richer semantic memory."""
+    text = (user_message or "").strip().lower()
+    if not text:
+        return False
+    if any(phrase in text for phrase in _SEMANTIC_REFLECTIVE_TRIGGER_PHRASES):
+        return True
+    return any(token in text for token in ("prefer", "preference", "routine", "pattern", "comfort", "safe", "settle"))
+
+
+def _semantic_query_requires_strict_overlap(user_message: str) -> bool:
+    """Require lexical grounding when a reflective prompt contains concrete nouns."""
+    return bool(_semantic_query_specific_tokens(user_message))
+
+
+def _semantic_query_specific_tokens(user_message: str) -> set[str]:
+    """Return concrete semantic-query tokens that should anchor retrieval."""
+    query_tokens = _honcho_query_tokens(" ".join(_build_episode_search_queries(user_message)))
+    if not query_tokens:
+        return set()
+    return {
+        token
+        for token in query_tokens
+        if token not in _SEMANTIC_GENERIC_QUERY_HINTS
+    }
+
+
+def _should_fallback_to_hot_semantic_memory(user_message: str) -> bool:
+    """Only fall back to generic hot facts when the prompt itself is broad."""
+    text = (user_message or "").strip()
+    if not text:
+        return True
+    if _should_probe_recent_episode_recall(text):
+        return False
+    if _semantic_query_specific_tokens(text):
+        return False
+    query_tokens = _honcho_query_tokens(" ".join(_build_episode_search_queries(text)))
+    if not query_tokens:
+        return True
+    return query_tokens <= _SEMANTIC_GENERIC_QUERY_HINTS
+
+
+def _memory_token_similarity(query_token: str, text_token: str) -> float:
+    """Return a small fuzzy similarity for simple inflections and shared stems."""
+    if not query_token or not text_token:
+        return 0.0
+    if query_token == text_token:
+        return 1.0
+    if len(query_token) >= 4 and len(text_token) >= 4:
+        if query_token.startswith(text_token) or text_token.startswith(query_token):
+            return 0.72
+    return 0.0
+
+
+def _memory_overlap_score(query_tokens: set[str], text_tokens: set[str]) -> float:
+    """Score lexical overlap with light prefix matching for close variants."""
+    if not query_tokens or not text_tokens:
+        return 0.0
+    score = 0.0
+    for query_token in query_tokens:
+        best = 0.0
+        for text_token in text_tokens:
+            best = max(best, _memory_token_similarity(query_token, text_token))
+        score += best
+    return score
+
+
+def _memory_internal_artifact_score(text: str) -> int:
+    """Heuristically penalize tool chatter and internal implementation details."""
+    lowered = (text or "").lower()
+    if not lowered:
+        return 0
+
+    score = 0
+    for hint in _MEMORY_INTERNAL_ARTIFACT_STRONG_HINTS:
+        if hint in lowered:
+            score += 60
+    for hint in _MEMORY_INTERNAL_ARTIFACT_SOFT_HINTS:
+        if hint in lowered:
+            score += 18
+    if re.search(r"/[A-Za-z0-9._/\-]+", text or ""):
+        score += 16
+    if re.search(r"\.(?:py|json|yaml|yml|mid|midi|wav|mp3|m4a)\b", lowered):
+        score += 10
+    if lowered.count("assistant:") and "user:" not in lowered and score > 0:
+        score += 12
+    return score
+
+
+def _memory_user_facing_score(text: str, *, role: str = "") -> int:
+    """Reward phrasing that reads like a user-visible milestone or recollection."""
+    lowered = (text or "").lower()
+    if not lowered:
+        return 0
+
+    score = 0
+    if role == "user":
+        score += 24
+    elif role == "assistant":
+        score += 8
+    for hint in _MEMORY_USER_FACING_HINTS:
+        if hint in lowered:
+            score += 14
+    if "?" in text and role == "user":
+        score += 8
+    if "media:" in lowered:
+        score += 8
+    if re.search(r"\b(?:g minor|quadra|macintosh|chipotle|discord|client|move|moving|movers|floor|elevator)\b", lowered):
+        score += 8
+    return score
+
+
+def _memory_low_signal_penalty(text: str) -> int:
+    """Penalize acknowledgement filler that should not dominate stored scenes."""
+    lowered = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not lowered:
+        return 0
+    if lowered in _LOW_SIGNAL_MEMORY_PHRASES:
+        return 44
+    if len(lowered) <= 12 and lowered in {"ok", "okay", "thanks", "yep", "yeah", "mhm"}:
+        return 36
+    return 0
+
+
+def _memory_query_specific_penalty(content: str, user_message: str) -> int:
+    """Down-rank ambiguous phrase matches that collide with a specific memory cue."""
+    lowered = (content or "").lower()
+    query_tokens = _honcho_query_tokens(user_message)
+    score = 0
+    if {"move", "moving"} & query_tokens:
+        if "moving parts" in lowered:
+            score += 110
+        if "move on" in lowered:
+            score += 90
+    return score
+
+
+def _memory_temporal_location_bonus(content: str, user_message: str) -> int:
+    """Boost lines that answer concrete when/where factual recall prompts."""
+    lowered = (content or "").lower()
+    query_text = (user_message or "").lower()
+    if not lowered or not query_text:
+        return 0
+
+    score = 0
+    if any(phrase in query_text for phrase in ("when am i", "where am i", "where to", "moving")):
+        if re.search(r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b", lowered):
+            score += 28
+        if re.search(r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", lowered):
+            score += 22
+        if re.search(r"\b\d{1,2}(?:st|nd|rd|th)?\b", lowered):
+            score += 22
+        if any(token in lowered for token in ("floor", "building", "elevator", "same-building", "movers")):
+            score += 26
+    return score
+
+
+def _memory_has_temporal_detail(text: str) -> bool:
+    lowered = (text or "").lower()
+    if not lowered:
+        return False
+    if re.search(r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b", lowered):
+        return True
+    if re.search(r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", lowered):
+        return True
+    if re.search(r"\b\d{1,2}(?:st|nd|rd|th)?\b", lowered):
+        return True
+    if re.search(r"\b\d{1,2}:\d{2}\b", lowered):
+        return True
+    return False
+
+
+def _memory_has_future_commitment(text: str) -> bool:
+    lowered = re.sub(r"\s+", " ", (text or "").lower())
+    if not lowered:
+        return False
+    if any(hint in lowered for hint in _MEMORY_FUTURE_HINTS):
+        return True
+    return bool(re.search(r"\b(?:i|we)\s+(?:am|are|will|need to|have to|going to)\b", lowered))
+
+
+def _memory_has_meaningful_outcome(text: str) -> bool:
+    lowered = (text or "").lower()
+    if not lowered:
+        return False
+    return any(
+        hint in lowered
+        for hint in (
+            "here it is",
+            "is here",
+            "did it",
+            "done!",
+            "got it working",
+            "ready at",
+            "rendered",
+            "generated",
+            "built",
+            "coded",
+            "sent it",
+        )
+    )
+
+
+def _memory_preference_signal_strength(text: str) -> int:
+    return 28 if _semantic_preference_candidate(text, tags=[]) else 0
+
+
+def _memory_emotion_signal_strength(text: str) -> int:
+    tokens = _honcho_query_tokens(text)
+    hits = tokens & _MEMORY_EMOTION_HINTS
+    return min(len(hits) * 8, 28)
+
+
+def _memory_specificity_signal_strength(text: str) -> int:
+    tokens = _honcho_query_tokens(text)
+    long_tokens = [token for token in tokens if len(token) >= 6 and token not in _HONCHO_TASK_KEYWORDS]
+    score = min(len(long_tokens) * 2, 16)
+    if _memory_has_temporal_detail(text):
+        score += 10
+    if re.search(r"\bfrom\b.+\bto\b", (text or "").lower()):
+        score += 10
+    return score
+
+
+def _memory_scene_importance(scene: list[dict[str, Any]], user_message: str) -> int:
+    """Estimate whether a scene is likely to matter later, beyond topic keywords."""
+    scene_text = _episode_scene_text(scene)
+    score = 0
+    line_scores: list[int] = []
+    if any(str(item.get("role") or "").lower() == "user" for item in scene):
+        score += 8
+
+    for item in scene:
+        role = str(item.get("role") or "").lower()
+        content = str(item.get("content") or "")
+        line_score = 0
+        if role == "user":
+            line_score += 8
+        line_score += _memory_preference_signal_strength(content)
+        line_score += _memory_emotion_signal_strength(content)
+        line_score += _memory_specificity_signal_strength(content)
+        if _memory_has_future_commitment(content):
+            line_score += 18
+        if _memory_has_future_commitment(content) and _memory_has_temporal_detail(content):
+            line_score += 20
+        if _memory_has_meaningful_outcome(content):
+            line_score += 32
+            if role == "assistant":
+                line_score += 10
+        artifact_penalty = _memory_internal_artifact_score(content)
+        if _memory_has_meaningful_outcome(content) or (_memory_has_future_commitment(content) and _memory_has_temporal_detail(content)):
+            artifact_penalty = min(artifact_penalty, 24)
+        line_score -= artifact_penalty
+        line_score -= _memory_low_signal_penalty(content)
+        line_scores.append(line_score)
+
+    score += max(line_scores or [0])
+    if len(line_scores) >= 2:
+        score += max(sorted(line_scores)[-2] // 2, 0)
+    score += _memory_preference_signal_strength(scene_text)
+    score += _memory_emotion_signal_strength(scene_text)
+    if _memory_has_future_commitment(scene_text):
+        score += 8
+    if _memory_has_meaningful_outcome(scene_text):
+        score += 10
+    if _should_probe_recent_episode_recall(user_message):
+        score += 10
+    return max(score, 0)
+
+
+def _episode_recall_style(user_message: str) -> str:
+    """Classify a recall prompt as social/episodic or project/factual."""
+    text = (user_message or "").strip().lower()
+    tokens = _honcho_query_tokens(text)
+    if not tokens:
+        return _honcho_turn_kind(user_message)
+    if tokens & (_EPISODE_MEMORY_HINTS | _HONCHO_CASUAL_HINTS | _SEMANTIC_COMFORT_HINTS | _SEMANTIC_CARE_HINTS | _SEMANTIC_ROUTINE_HINTS):
+        return "casual"
+    if _should_probe_recent_episode_recall(user_message):
+        return "project"
+    return _honcho_turn_kind(user_message)
+
+
+def _memory_line_relevance_score(content: str, role: str, user_message: str) -> float:
+    """Score a single transcript line for memory rendering and project recall."""
+    query_tokens = _honcho_query_tokens(" ".join(_build_episode_search_queries(user_message)))
+    line_tokens = _honcho_query_tokens(content)
+    style = _episode_recall_style(user_message)
+
+    overlap = _memory_overlap_score(query_tokens, line_tokens)
+    score = overlap * 42
+    score += _memory_user_facing_score(content, role=role)
+    score += _memory_temporal_location_bonus(content, user_message)
+    score -= _memory_internal_artifact_score(content)
+    score -= _memory_low_signal_penalty(content)
+    score -= _memory_query_specific_penalty(content, user_message)
+
+    if query_tokens and overlap == 0:
+        score -= 24
+    if style == "casual":
+        if line_tokens & _HONCHO_TASK_KEYWORDS:
+            score -= 56
+        if line_tokens & _EPISODE_MEMORY_HINTS:
+            score += 16
+    elif style == "project":
+        if line_tokens & _HONCHO_TASK_KEYWORDS:
+            score += 6
+        if role == "user":
+            score += 10
+
+    return score
+
+
+def _select_displayable_memory_lines(
+    items: list[dict[str, Any]],
+    user_message: str,
+    *,
+    max_lines: int = 3,
+    max_chars: int = 420,
+) -> list[str]:
+    """Choose the most user-facing context lines for recall rendering."""
+    candidates: list[tuple[float, int, str]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        label = "User" if role == "user" else "Assistant"
+        rendered = f"{label}: {_truncate_honcho_text(content, 180)}"
+        score = _memory_line_relevance_score(content, role, user_message)
+        candidates.append((score, idx, rendered))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    chosen: list[tuple[int, str]] = []
+    remaining = max_chars
+    for score, idx, rendered in candidates:
+        if score <= 0 and chosen:
+            continue
+        projected = len(rendered) + (1 if chosen else 0)
+        if projected > remaining and chosen:
+            continue
+        chosen.append((idx, rendered))
+        remaining -= projected
+        if len(chosen) >= max_lines or remaining <= 0:
+            break
+
+    if not chosen:
+        return []
+    chosen.sort(key=lambda item: item[0])
+    return [line for _idx, line in chosen]
 
 
 def _episode_temporal_focus(user_message: str, *, now: datetime | None = None) -> dict[str, Any]:
@@ -725,6 +1243,343 @@ def _build_episode_search_queries(user_message: str) -> list[str]:
 
     raw_query = re.sub(r"[^\w\s-]", " ", raw_text).strip()
     return [raw_query] if raw_query else []
+
+
+def _episode_witness_snippets_from_scene(
+    scene: list[dict[str, Any]],
+    *,
+    max_items: int = 3,
+    max_chars: int = 300,
+) -> list[str]:
+    """Store a few exact transcript lines as quote witnesses for later recall."""
+    witnesses: list[str] = []
+    remaining = max_chars
+    for item in scene:
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        label = "User" if role == "user" else "Assistant"
+        snippet = f"{label}: {content}"
+        if witnesses and len(snippet) > remaining:
+            break
+        witnesses.append(_truncate_honcho_text(snippet, min(220, remaining)))
+        remaining -= len(witnesses[-1]) + 1
+        if len(witnesses) >= max_items or remaining <= 0:
+            break
+    return witnesses
+
+
+def _semantic_fact_type_label(fact_type: str) -> str:
+    """Render semantic fact types in a human-readable way."""
+    normalized = str(fact_type or "fact").strip().replace("_", " ")
+    if not normalized:
+        normalized = "fact"
+    return normalized.title()
+
+
+def _semantic_fact_fingerprint(
+    *,
+    source: str,
+    user_id: str | None,
+    fact_type: str,
+    target: str,
+) -> str:
+    """Create a stable dedupe key for semantic memory facts."""
+    payload = json.dumps(
+        {
+            "source": str(source or "").strip(),
+            "user_id": str(user_id or "").strip(),
+            "fact_type": str(fact_type or "").strip().lower(),
+            "target": re.sub(r"\s+", " ", str(target or "").strip().lower()),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _semantic_scope_label(tags: list[str], fact_type: str) -> str:
+    """Choose a stable scope label so related semantic facts cool together."""
+    lowered_tags = [str(tag).strip().lower() for tag in tags if str(tag).strip()]
+    if fact_type == "preference":
+        return lowered_tags[0] if lowered_tags else "preferences"
+    if fact_type == "plan":
+        return lowered_tags[0] if lowered_tags else "plans"
+    if lowered_tags:
+        return lowered_tags[0]
+    return fact_type or "general"
+
+
+def _semantic_pattern_candidate(
+    *,
+    tags: list[str],
+    summaries: list[str],
+) -> dict[str, str] | None:
+    """Synthesize a small typed semantic fact from repeated episodic scenes."""
+    lowered_tags = [str(tag).strip().lower() for tag in tags if str(tag).strip()]
+    if not lowered_tags:
+        return None
+    tag_set = set(lowered_tags)
+    top_tags = lowered_tags[:3]
+
+    if tag_set & _SEMANTIC_COMFORT_HINTS:
+        return {
+            "fact_type": "comfort_pattern",
+            "target": "comfort rituals",
+            "content": "Blanket, warmth, and snuggle scenes keep recurring as a source of comfort and closeness.",
+        }
+    if tag_set & _SEMANTIC_CARE_HINTS:
+        return {
+            "fact_type": "care_pattern",
+            "target": "care moments",
+            "content": "Body-care and accident moments recur as emotionally sensitive caregiving scenes.",
+        }
+    if tag_set & _SEMANTIC_ROUTINE_HINTS:
+        return {
+            "fact_type": "routine",
+            "target": "shared routines",
+            "content": f"{', '.join(top_tags[:2])} moments keep resurfacing as a shared routine.",
+        }
+    return {
+        "fact_type": "pattern",
+        "target": ", ".join(top_tags),
+        "content": f"{', '.join(top_tags)} keeps resurfacing as a recurring shared theme.",
+    }
+
+
+def _semantic_preference_candidate(scene_text: str, *, tags: list[str]) -> dict[str, str] | None:
+    """Extract an explicit preference from direct conversation wording when present."""
+    text = re.sub(r"\s+", " ", scene_text or "")
+    if not text:
+        return None
+
+    patterns = (
+        r"\b(?:i|you)\s+(?:really\s+)?(?:like|love|prefer|want|need)\s+([a-z][a-z0-9' -]{2,60})",
+        r"\bmy favorite(?: thing)?\s+is\s+([a-z][a-z0-9' -]{2,60})",
+        r"\b([a-z][a-z0-9' -]{2,40}?)\s+(?:always\s+)?sounds\s+(?:really\s+|especially\s+)?good\b",
+    )
+    phrase = ""
+    for pattern in patterns:
+        match = re.search(pattern, text.lower())
+        if not match:
+            continue
+        phrase = re.split(r"\b(?:because|when|if|and|but|so)\b", match.group(1).strip())[0].strip(" .,!?:;")
+        phrase = re.sub(
+            r"^(?:tanner|leander|user|assistant)\s+(?:mentioned|mentions|said|says|noted|explicitly\s+said)\s+(?:that\s+)?",
+            "",
+            phrase,
+        ).strip()
+        phrase = re.sub(r"^(?:that|the)\s+", "", phrase).strip()
+        phrase = re.sub(r"\b(?:always|usually|especially|really)\b$", "", phrase).strip(" .,!?:;")
+        if 1 <= len(phrase.split()) <= 7:
+            break
+        phrase = ""
+    if not phrase:
+        return None
+
+    phrase_tokens = _honcho_query_tokens(phrase)
+    if phrase_tokens & _HONCHO_TASK_KEYWORDS:
+        return None
+    target = phrase
+    if tags:
+        target = target or str(tags[0]).strip().lower()
+    return {
+        "fact_type": "preference",
+        "target": target,
+        "content": f"An explicit preference for {phrase} showed up in conversation.",
+    }
+
+
+def _semantic_plan_candidate(scene_text: str, *, tags: list[str]) -> dict[str, str] | None:
+    """Extract a future-facing logistical detail that should stick even after one mention."""
+    text = re.sub(r"\s+", " ", scene_text or "").strip()
+    lowered = text.lower()
+    if not lowered:
+        return None
+    if not (_memory_has_future_commitment(lowered) and _memory_has_temporal_detail(lowered)):
+        return None
+
+    clause = ""
+    match = re.search(r"\b(?:i|we)\s+(?:am|are|will|need to|have to|going to)\s+([^.?!]{8,160})", lowered)
+    if match:
+        clause = match.group(1).strip(" .,!?:;")
+    if not clause:
+        clause = lowered[:160].strip(" .,!?:;")
+    clause = re.sub(r"\b(?:and|but|so)\b.*$", "", clause).strip(" .,!?:;")
+    if not clause:
+        return None
+
+    target = ""
+    for tag in tags:
+        tag_value = str(tag).strip().lower()
+        if not tag_value or tag_value in _SEMANTIC_NOISE_TAGS or tag_value in _HONCHO_TASK_KEYWORDS:
+            continue
+        target = tag_value
+        break
+    target = target or "future plans"
+    return {
+        "fact_type": "plan",
+        "target": target,
+        "content": f"Future plan noted: {clause}.",
+    }
+
+
+def _synthesize_semantic_facts_from_episodes(
+    episodes: list[dict[str, Any]],
+    user_message: str,
+) -> list[dict[str, Any]]:
+    """Build ephemeral semantic facts directly from relevant stored episodes."""
+    if not episodes:
+        return []
+
+    selected = _select_recent_stored_episodes(episodes, user_message, max_items=3)
+    if not selected:
+        return []
+
+    specific_tokens = _semantic_query_specific_tokens(user_message)
+    aggregated_tags = Counter(
+        str(tag).strip().lower()
+        for episode in selected
+        for tag in (episode.get("tags") or [])
+        if str(tag).strip()
+    )
+    top_tags = [
+        tag
+        for tag, _count in aggregated_tags.most_common()
+        if tag not in _HONCHO_TASK_KEYWORDS and tag not in _SEMANTIC_NOISE_TAGS
+    ][:3]
+    combined_scene_text = _episode_combined_text(
+        [
+            str(episode.get("summary") or "")
+            for episode in selected
+        ]
+        + [
+            str(episode.get("excerpt") or "")
+            for episode in selected
+        ]
+    )
+    if specific_tokens and _memory_overlap_score(specific_tokens, _honcho_query_tokens(combined_scene_text)) <= 0:
+        return []
+
+    facts: list[dict[str, Any]] = []
+    preference_candidate = _semantic_preference_candidate(combined_scene_text, tags=top_tags)
+    if preference_candidate:
+        preference_candidate["support"] = _truncate_honcho_text(str(selected[0].get("summary") or "").strip(), 120)
+        facts.append(preference_candidate)
+    plan_candidate = _semantic_plan_candidate(combined_scene_text, tags=top_tags)
+    if plan_candidate:
+        plan_candidate["support"] = _truncate_honcho_text(str(selected[0].get("summary") or "").strip(), 120)
+        facts.append(plan_candidate)
+
+    distinct_days = {
+        _episode_match_datetime(ep.get("ended_at") or ep.get("started_at")).date()
+        for ep in selected
+        if _episode_match_datetime(ep.get("ended_at") or ep.get("started_at")) is not None
+    }
+    pattern_candidate = _semantic_pattern_candidate(
+        tags=top_tags,
+        summaries=[str(ep.get("summary") or "") for ep in selected],
+    )
+    if pattern_candidate and (len(distinct_days) >= 2 or len(selected) >= 2):
+        pattern_candidate["support"] = _truncate_honcho_text(str(selected[0].get("summary") or "").strip(), 120)
+        facts.append(pattern_candidate)
+
+    return facts
+
+
+def _select_relevant_semantic_facts(
+    facts: list[dict[str, Any]],
+    user_message: str,
+    *,
+    max_items: int = 2,
+    strict_overlap: bool = False,
+    required_tokens: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Rank semantic facts by lexical overlap, salience, and recency."""
+    if not facts:
+        return []
+
+    query_tokens = _honcho_query_tokens(" ".join(_build_episode_search_queries(user_message)))
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, fact in enumerate(facts):
+        target_text = str(fact.get("target") or "").strip().lower()
+        scope_label = str(fact.get("scope_label") or "").strip().lower()
+        target_tokens = _honcho_query_tokens(target_text)
+        if scope_label in {"assistant", "user"} and target_tokens <= (_SEMANTIC_NOISE_TAGS | _HONCHO_TASK_KEYWORDS):
+            continue
+        if target_tokens and target_tokens <= (_SEMANTIC_NOISE_TAGS | _HONCHO_TASK_KEYWORDS):
+            continue
+        text = _episode_combined_text(
+            [
+                str(fact.get("target") or ""),
+                str(fact.get("content") or ""),
+                str(fact.get("scope_label") or ""),
+            ]
+        )
+        tokens = _honcho_query_tokens(text)
+        overlap = _memory_overlap_score(query_tokens, tokens) if query_tokens else 0.0
+        required_overlap = _memory_overlap_score(required_tokens or set(), tokens) if required_tokens else 0.0
+        if strict_overlap and query_tokens and overlap <= 0:
+            continue
+        if required_tokens and required_overlap <= 0:
+            continue
+        score = float(overlap * 40)
+        score += min(int(fact.get("salience") or 0), 100) * 0.5
+        score += min(int(fact.get("ref_count") or 0), 10) * 2.0
+        if str(fact.get("status") or "").lower() == "hot":
+            score += 12
+        scored.append((score, idx, fact))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for score, _idx, fact in scored:
+        if selected and score <= 0:
+            continue
+        key = str(fact.get("fingerprint") or "") or _episode_combined_text(
+            [str(fact.get("target") or ""), str(fact.get("content") or "")]
+        ).lower()
+        if not key or key in seen:
+            continue
+        selected.append(fact)
+        seen.add(key)
+        if len(selected) >= max_items:
+            break
+    return selected
+
+
+def _format_semantic_fact_section(
+    facts: list[dict[str, Any]],
+    *,
+    title: str = "Durable semantic memory",
+    max_chars: int = 360,
+    include_support: bool = False,
+) -> str:
+    """Render a compact typed semantic-memory block."""
+    if not facts:
+        return ""
+
+    lines: list[str] = [f"## {title}"]
+    remaining = max_chars
+    for fact in facts:
+        fact_type = _semantic_fact_type_label(str(fact.get("fact_type") or "fact"))
+        target = _truncate_honcho_text(str(fact.get("target") or "").strip(), 80)
+        content = _truncate_honcho_text(str(fact.get("content") or "").strip(), 180)
+        line = f"- {fact_type}: {target}. {content}".strip()
+        support = ""
+        if include_support:
+            raw_support = str(fact.get("support") or "").strip()
+            if raw_support:
+                support = f"\n  Evidence: {_truncate_honcho_text(raw_support, 120)}"
+        block = f"{line}{support}"
+        if len(block) > remaining and len(lines) > 1:
+            continue
+        lines.append(block)
+        remaining -= len(block) + 1
+        if remaining <= 0:
+            break
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def _episode_combined_text(parts: list[str]) -> str:
@@ -920,6 +1775,9 @@ def _episode_scene_score(scene: list[dict[str, Any]], user_message: str) -> int:
     if {"user", "assistant"} <= roles:
         score += 28
     score += min(len(scene_tokens & _EPISODE_MEMORY_HINTS) * 16, 80)
+    score += min(sum(_memory_user_facing_score(str(item.get("content") or ""), role=str(item.get("role") or "").lower()) for item in scene), 60)
+    score -= min(sum(_memory_internal_artifact_score(str(item.get("content") or "")) for item in scene), 140)
+    score -= min(sum(_memory_low_signal_penalty(str(item.get("content") or "")) for item in scene), 80)
     if turn_kind == "casual":
         score += 24
     if scene_tokens & _HONCHO_TASK_KEYWORDS:
@@ -944,8 +1802,11 @@ def _episode_scene_summary(scene: list[dict[str, Any]], user_message: str) -> st
             continue
         content_tokens = _honcho_query_tokens(content)
         score = float(len(content_tokens & preferred_tokens) * 10)
-        if str(item.get("role") or "").lower() == "assistant":
+        role = str(item.get("role") or "").lower()
+        if role == "assistant":
             score += 6
+        score += _memory_user_facing_score(content, role=role)
+        score -= _memory_internal_artifact_score(content)
         score -= min(len(content) / 100.0, 4.0)
         if score > best_score:
             best_line = content
@@ -1013,7 +1874,7 @@ def _select_recent_stored_episodes(
     ref_now = now or _episode_recall_now()
     focus = _episode_temporal_focus(user_message, now=ref_now)
     query_tokens = _honcho_query_tokens(" ".join(_build_episode_search_queries(user_message)))
-    turn_kind = _honcho_turn_kind(user_message)
+    recall_style = _episode_recall_style(user_message)
 
     scored: list[tuple[float, datetime | None, int, dict[str, Any], bool]] = []
     for idx, episode in enumerate(episodes):
@@ -1025,17 +1886,24 @@ def _select_recent_stored_episodes(
             ]
         )
         tokens = _honcho_query_tokens(text)
-        overlap = len(query_tokens & tokens) if query_tokens else 0
+        overlap = _memory_overlap_score(query_tokens, tokens) if query_tokens else 0.0
         score = float(overlap * 50)
         score += min(int(episode.get("salience") or 0), 120) * 0.6
+        score += _memory_user_facing_score(text)
+        score -= _memory_internal_artifact_score(text)
 
-        if turn_kind == "casual":
+        if recall_style == "casual":
             if tokens & _HONCHO_TASK_KEYWORDS:
                 score -= 80
             if tokens & _EPISODE_MEMORY_HINTS:
                 score += 16
+        elif recall_style == "project":
+            if tokens & _HONCHO_TASK_KEYWORDS:
+                score += 6
+            if overlap > 0:
+                score += 10
         elif tokens & _HONCHO_TASK_KEYWORDS:
-            score += 10
+            score += 8
 
         match_dt = _episode_match_datetime(episode.get("ended_at") or episode.get("started_at"), now=ref_now)
         temporal_score, temporal_match = _episode_temporal_match_score(match_dt, focus, now=ref_now)
@@ -1124,6 +1992,57 @@ def _format_stored_episode_recall_section(
     return "## Recent episode recall\n" + "\n\n".join(blocks)
 
 
+def _format_episode_witness_section(
+    episodes: list[dict[str, Any]],
+    *,
+    session_db=None,
+    now: datetime | None = None,
+    max_chars: int = 420,
+) -> str:
+    """Render exact archival transcript snippets for quote-style recall turns."""
+    if not episodes:
+        return ""
+
+    remaining = max_chars
+    blocks: list[str] = []
+    for episode in episodes:
+        lines: list[str] = []
+        source_message_ids = episode.get("source_message_ids") or []
+        if session_db is not None and source_message_ids:
+            try:
+                for row in session_db.get_messages_by_ids(source_message_ids)[:3]:
+                    role = str(row.get("role") or "").strip().lower()
+                    content = str(row.get("content") or "").strip()
+                    if role not in {"user", "assistant"} or not content:
+                        continue
+                    label = "User" if role == "user" else "Assistant"
+                    lines.append(f"{label}: {_truncate_honcho_text(content, 180)}")
+            except Exception:
+                lines = []
+        if not lines:
+            lines = [
+                _truncate_honcho_text(str(snippet).strip(), 180)
+                for snippet in (episode.get("witness_snippets") or [])
+                if str(snippet).strip()
+            ][:3]
+        if not lines:
+            continue
+
+        heading = _format_episode_heading(episode.get("ended_at") or episode.get("started_at"), now=now)
+        block = f"{heading}\n" + "\n".join(lines[:3])
+        projected_len = len(block) + (2 if blocks else 0)
+        if projected_len > remaining and blocks:
+            continue
+        blocks.append(block)
+        remaining -= projected_len
+        if remaining <= 0:
+            break
+
+    if not blocks:
+        return ""
+    return "## Exact recalled snippets\n" + "\n\n".join(blocks)
+
+
 def _select_recent_episode_matches(
     matches: list[dict[str, Any]],
     user_message: str,
@@ -1138,7 +2057,7 @@ def _select_recent_episode_matches(
     ref_now = now or _episode_recall_now()
     focus = _episode_temporal_focus(user_message, now=ref_now)
     query_tokens = _honcho_query_tokens(" ".join(_build_episode_search_queries(user_message)))
-    turn_kind = _honcho_turn_kind(user_message)
+    recall_style = _episode_recall_style(user_message)
 
     scored: list[tuple[float, datetime | None, int, dict[str, Any], bool]] = []
     for idx, match in enumerate(matches):
@@ -1152,19 +2071,26 @@ def _select_recent_episode_matches(
             ]
         )
         match_tokens = _honcho_query_tokens(match_text)
-        overlap = len(query_tokens & match_tokens) if query_tokens else 0
+        overlap = _memory_overlap_score(query_tokens, match_tokens) if query_tokens else 0.0
         task_token_hits = match_tokens & _HONCHO_TASK_KEYWORDS
         casual_token_hits = match_tokens & _HONCHO_CASUAL_HINTS
 
         score = float(overlap * 45)
         if ">>>" in str(match.get("snippet") or ""):
             score += 12
+        score += _memory_user_facing_score(match_text, role=str(match.get("role") or "").strip().lower())
+        score -= _memory_internal_artifact_score(match_text)
 
-        if turn_kind == "casual":
+        if recall_style == "casual":
             if task_token_hits:
                 score -= 96
             if casual_token_hits:
                 score += 14
+        elif recall_style == "project":
+            if task_token_hits:
+                score += 6
+            if str(match.get("role") or "").strip().lower() == "user":
+                score += 12
         else:
             if task_token_hits:
                 score += 12
@@ -1260,6 +2186,7 @@ def _select_recent_episode_matches(
 def _format_recent_episode_recall_section(
     matches: list[dict[str, Any]],
     *,
+    user_message: str = "",
     now: datetime | None = None,
     max_chars: int = 520,
 ) -> str:
@@ -1285,20 +2212,12 @@ def _format_recent_episode_recall_section(
         else:
             heading = "[Recent]"
 
-        lines: list[str] = []
-        for item in match.get("context") or []:
-            if not isinstance(item, dict):
-                continue
-            role = str(item.get("role") or "").strip().lower()
-            if role not in {"user", "assistant"}:
-                continue
-            content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
-            if not content:
-                continue
-            label = "User" if role == "user" else "Assistant"
-            lines.append(f"{label}: {_truncate_honcho_text(content, 140)}")
-            if len(lines) >= 3:
-                break
+        lines = _select_displayable_memory_lines(
+            list(match.get("context") or []),
+            user_message,
+            max_lines=3,
+            max_chars=360,
+        )
 
         if not lines:
             snippet = re.sub(r"\s+", " ", str(match.get("snippet") or "")).replace(">>>", "").replace("<<<", "").strip()
@@ -1320,6 +2239,50 @@ def _format_recent_episode_recall_section(
     if not blocks:
         return ""
     return "## Recent episode recall\n" + "\n\n".join(blocks)
+
+
+def _format_transcript_witness_section(
+    matches: list[dict[str, Any]],
+    *,
+    user_message: str = "",
+    now: datetime | None = None,
+    max_chars: int = 420,
+) -> str:
+    """Render exact transcript snippets directly from transcript search hits."""
+    if not matches:
+        return ""
+
+    ref_now = now or _episode_recall_now()
+    remaining = max_chars
+    blocks: list[str] = []
+
+    for match in matches:
+        heading = _format_episode_heading(match.get("timestamp"), now=ref_now)
+        lines = _select_displayable_memory_lines(
+            list(match.get("context") or []),
+            user_message,
+            max_lines=3,
+            max_chars=340,
+        )
+        if not lines:
+            snippet = re.sub(r"\s+", " ", str(match.get("snippet") or "")).replace(">>>", "").replace("<<<", "").strip()
+            if snippet:
+                lines.append(_truncate_honcho_text(snippet, 200))
+        if not lines:
+            continue
+
+        block = f"{heading}\n" + "\n".join(lines)
+        projected_len = len(block) + (2 if blocks else 0)
+        if projected_len > remaining and blocks:
+            continue
+        blocks.append(block)
+        remaining -= projected_len
+        if remaining <= 0:
+            break
+
+    if not blocks:
+        return ""
+    return "## Exact recalled snippets\n" + "\n\n".join(blocks)
 
 
 def _format_episode_pattern_section(
@@ -3674,14 +4637,22 @@ class AIAgent:
             if recent_episode:
                 parts.append(recent_episode)
 
+            semantic_memory = self._semantic_memory_context(user_message)
+            if semantic_memory:
+                parts.append(semantic_memory)
+
             ctx = self._honcho.pop_context_result(self._honcho_session_key)
             if not ctx:
                 ctx = self._honcho.get_prefetch_context(self._honcho_session_key)
+            if not isinstance(ctx, dict):
+                ctx = {}
 
             query_ctx = self._honcho.get_query_context(
                 self._honcho_session_key,
                 user_message,
             )
+            if not isinstance(query_ctx, dict):
+                query_ctx = {}
             if query_ctx:
                 relevant_section = _build_honcho_memory_section(
                     "Relevant Honcho gist",
@@ -3749,6 +4720,299 @@ class AIAgent:
             logger.debug("Honcho prefetch failed (non-fatal): %s", e)
             return ""
 
+    def _memory_scope_filters(self) -> tuple[str, str | None]:
+        """Resolve the current source/user scope for local memory retrieval."""
+        source_value = str(self.platform or "").strip()
+        user_id_value: str | None = None
+        if not self._session_db or not self.session_id:
+            return source_value, user_id_value
+        try:
+            session_row = self._session_db.get_session(self.session_id)
+        except Exception:
+            session_row = None
+        if isinstance(session_row, dict):
+            source_candidate = str(session_row.get("source") or "").strip()
+            if source_candidate:
+                source_value = source_candidate
+            raw_user_id = session_row.get("user_id")
+            if raw_user_id is not None and str(raw_user_id).strip():
+                user_id_value = str(raw_user_id).strip()
+        return source_value, user_id_value
+
+    def _semantic_memory_context(self, user_message: str) -> str:
+        """Return a tiny durable semantic-memory block relevant to the current cue."""
+        if not self._session_db:
+            return ""
+
+        source_value, user_id_value = self._memory_scope_filters()
+        if not source_value:
+            return ""
+        expand = _should_expand_semantic_context(user_message)
+        if _should_probe_recent_episode_recall(user_message) and not expand:
+            return ""
+        strict_overlap = _semantic_query_requires_strict_overlap(user_message)
+        required_tokens = _semantic_query_specific_tokens(user_message) if strict_overlap else set()
+
+        query_variants = _build_episode_search_queries(user_message)
+        merged: dict[Any, dict[str, Any]] = {}
+        for query in query_variants[:2]:
+            try:
+                results = self._session_db.search_semantic_facts(
+                    query=query,
+                    source_filter=[source_value],
+                    user_id_filter=user_id_value,
+                    limit=8,
+                    offset=0,
+                    status_filter=["hot", "cold"],
+                )
+            except Exception as exc:
+                logger.debug("Semantic memory search failed (non-fatal): %s", exc)
+                results = []
+            if not isinstance(results, list):
+                try:
+                    results = list(results or [])
+                except TypeError:
+                    results = []
+            for fact in results or []:
+                key = fact.get("id")
+                if key is None:
+                    key = (
+                        fact.get("fingerprint"),
+                        fact.get("target"),
+                        fact.get("content"),
+                    )
+                merged.setdefault(key, fact)
+
+        selected = _select_relevant_semantic_facts(
+            list(merged.values()),
+            user_message,
+            strict_overlap=strict_overlap or not expand,
+            required_tokens=required_tokens,
+        )
+        if selected:
+            for fact in selected:
+                fact_id = fact.get("id")
+                if fact_id is None:
+                    continue
+                try:
+                    self._session_db.mark_semantic_fact_recalled(
+                        int(fact_id),
+                        current_turn=self._user_turn_count,
+                    )
+                except Exception as exc:
+                    logger.debug("Semantic fact recall marking failed (non-fatal): %s", exc)
+            return _format_semantic_fact_section(
+                selected,
+                title="Relevant semantic memory",
+                max_chars=520 if expand else 360,
+                include_support=expand,
+            )
+
+        episode_matches: dict[Any, dict[str, Any]] = {}
+        for query in query_variants[:2]:
+            try:
+                results = self._session_db.search_episodes(
+                    query=query,
+                    source_filter=[source_value],
+                    user_id_filter=user_id_value,
+                    limit=8,
+                    offset=0,
+                )
+            except Exception as exc:
+                logger.debug("Semantic episode fallback search failed (non-fatal): %s", exc)
+                results = []
+            if not isinstance(results, list):
+                try:
+                    results = list(results or [])
+                except TypeError:
+                    results = []
+            for episode in results or []:
+                key = episode.get("id")
+                if key is None:
+                    key = (
+                        episode.get("fingerprint"),
+                        episode.get("started_at"),
+                        episode.get("summary"),
+                    )
+                episode_matches.setdefault(key, episode)
+
+        fallback_facts = _synthesize_semantic_facts_from_episodes(list(episode_matches.values()), user_message)
+        if fallback_facts:
+            return _format_semantic_fact_section(
+                fallback_facts,
+                title="Relevant semantic memory",
+                max_chars=560 if expand else 380,
+                include_support=True,
+            )
+
+        if self._user_turn_count <= 1 and _should_fallback_to_hot_semantic_memory(user_message):
+            try:
+                hot_facts = self._session_db.get_hot_semantic_facts(
+                    source_filter=[source_value],
+                    user_id_filter=user_id_value,
+                    limit=2,
+                    max_chars=280,
+                )
+            except Exception as exc:
+                logger.debug("Semantic hot-fact fetch failed (non-fatal): %s", exc)
+                hot_facts = []
+            if hot_facts:
+                return _format_semantic_fact_section(
+                    hot_facts,
+                    title="Durable semantic memory",
+                    max_chars=360 if expand else 280,
+                    include_support=expand,
+                )
+        return ""
+
+    def _semantic_memory_maintenance(self, *, source: str, user_id: str | None) -> None:
+        """Cool inactive semantic scopes and trim hot facts to the prompt budget."""
+        if not self._session_db or not source:
+            return
+        try:
+            self._session_db.tick_semantic_scopes(
+                turn=self._user_turn_count,
+                source_filter=[source],
+                user_id_filter=user_id,
+            )
+            self._session_db.rebalance_semantic_facts(
+                source_filter=[source],
+                user_id_filter=user_id,
+            )
+        except Exception as exc:
+            logger.debug("Semantic memory maintenance failed (non-fatal): %s", exc)
+
+    def _promote_semantic_memory_from_episode(
+        self,
+        *,
+        episode_id: int | None,
+        source: str,
+        user_id: str | None,
+        summary: str,
+        excerpt: str,
+        tags: list[str],
+        source_message_ids: list[int] | None,
+        importance: int = 0,
+    ) -> None:
+        """Promote repeated episodic scenes into a small typed semantic layer."""
+        if not self._session_db or not source:
+            return
+        clean_tags = [str(tag).strip().lower() for tag in tags if str(tag).strip()]
+        if not clean_tags and not excerpt:
+            return
+
+        try:
+            recent_episodes = self._session_db.list_episodes(
+                source_filter=[source],
+                user_id_filter=user_id,
+                since_ts=time.time() - (60 * 86_400),
+                limit=30,
+            )
+        except Exception as exc:
+            logger.debug("Semantic promotion skipped; failed to load episodes: %s", exc)
+            return
+
+        tag_set = set(clean_tags)
+        related: list[dict[str, Any]] = []
+        for episode in recent_episodes:
+            episode_tags = {
+                str(tag).strip().lower()
+                for tag in (episode.get("tags") or [])
+                if str(tag).strip()
+            }
+            if tag_set and episode_tags and not (tag_set & episode_tags):
+                continue
+            related.append(episode)
+
+        distinct_days = {
+            _episode_match_datetime(ep.get("ended_at") or ep.get("started_at")).date()
+            for ep in related
+            if _episode_match_datetime(ep.get("ended_at") or ep.get("started_at")) is not None
+        }
+        aggregated_tags = Counter(
+            str(tag).strip().lower()
+            for ep in related
+            for tag in (ep.get("tags") or [])
+            if str(tag).strip()
+        )
+        top_tags = [
+            tag
+            for tag, _count in aggregated_tags.most_common()
+            if tag not in _HONCHO_TASK_KEYWORDS and tag not in _SEMANTIC_NOISE_TAGS
+        ][:3] or clean_tags[:3]
+
+        scene_text = _episode_combined_text([summary, excerpt])
+        candidates: list[dict[str, str]] = []
+        preference_candidate = _semantic_preference_candidate(scene_text, tags=top_tags)
+        if preference_candidate:
+            candidates.append(preference_candidate)
+        plan_candidate = _semantic_plan_candidate(scene_text, tags=top_tags)
+        if plan_candidate and importance >= 55:
+            candidates.append(plan_candidate)
+        if len(distinct_days) >= 2 and len(related) >= 2:
+            pattern_candidate = _semantic_pattern_candidate(
+                tags=top_tags,
+                summaries=[str(ep.get("summary") or "") for ep in related],
+            )
+            if pattern_candidate:
+                candidates.append(pattern_candidate)
+
+        related_episode_ids = []
+        related_message_ids = list(source_message_ids or [])
+        for episode in related:
+            episode_row_id = episode.get("id")
+            if episode_row_id is not None:
+                try:
+                    related_episode_ids.append(int(episode_row_id))
+                except (TypeError, ValueError):
+                    pass
+            for value in episode.get("source_message_ids") or []:
+                try:
+                    related_message_ids.append(int(value))
+                except (TypeError, ValueError):
+                    continue
+        if episode_id is not None:
+            related_episode_ids.append(int(episode_id))
+        related_episode_ids = list(dict.fromkeys(related_episode_ids))
+        related_message_ids = list(dict.fromkeys(related_message_ids))
+
+        for candidate in candidates:
+            try:
+                self._session_db.add_semantic_fact(
+                    fingerprint=_semantic_fact_fingerprint(
+                        source=source,
+                        user_id=user_id,
+                        fact_type=candidate["fact_type"],
+                        target=candidate["target"],
+                    ),
+                    source=source,
+                    user_id=user_id,
+                    fact_type=candidate["fact_type"],
+                    target=candidate["target"],
+                    content=candidate["content"],
+                    search_text=_episode_combined_text(
+                        [
+                            candidate["target"],
+                            candidate["content"],
+                            summary,
+                            excerpt,
+                            " ".join(top_tags),
+                        ]
+                    ),
+                    scope_label=_semantic_scope_label(top_tags, candidate["fact_type"]),
+                    source_episode_ids=related_episode_ids,
+                    source_message_ids=related_message_ids,
+                    salience=max(
+                        84 if candidate["fact_type"] == "preference" else 78,
+                        min(int(importance), 100),
+                    ),
+                    current_turn=self._user_turn_count,
+                )
+            except Exception as exc:
+                logger.debug("Semantic fact promotion failed (non-fatal): %s", exc)
+
+        self._semantic_memory_maintenance(source=source, user_id=user_id)
+
     def _prune_episode_store(self, *, source: str, user_id: str | None) -> None:
         """Apply light automatic decay to weak, stale one-off episodes."""
         if not self._session_db or not source:
@@ -3768,10 +5032,10 @@ class AIAgent:
         source: str,
         user_id: str | None,
         user_message: str,
-    ) -> None:
+    ) -> int | None:
         """Persist a transcript-derived episode when recall succeeds before storage exists."""
         if not self._session_db or not isinstance(match, dict):
-            return
+            return None
 
         context = []
         for item in match.get("context") or []:
@@ -3795,14 +5059,15 @@ class AIAgent:
                 context = [{"role": role, "content": _truncate_honcho_text(snippet, 180), "timestamp": match.get("timestamp")}]
 
         if len(context) < 1:
-            return
+            return None
 
         summary = _episode_scene_summary(context, user_message)
         excerpt = _episode_scene_excerpt(context)
         if not summary or not excerpt:
-            return
+            return None
 
         tags = _episode_scene_tags(context, user_message)
+        witness_snippets = _episode_witness_snippets_from_scene(context)
         started_at = float(match.get("timestamp") or time.time())
         ended_at = started_at
         fingerprint = _episode_fingerprint(
@@ -3812,7 +5077,8 @@ class AIAgent:
             excerpt=excerpt,
         )
         try:
-            self._session_db.add_episode(
+            importance = _memory_scene_importance(context, user_message)
+            row_id = self._session_db.add_episode(
                 fingerprint=fingerprint,
                 session_id=match.get("session_id"),
                 source=source,
@@ -3822,19 +5088,33 @@ class AIAgent:
                 search_text=_episode_combined_text([summary, excerpt, " ".join(tags)]),
                 kind="event",
                 source_kind="transcript_backfill",
+                witness_snippets=witness_snippets,
                 tags=tags,
                 source_message_ids=[match["id"]] if match.get("id") is not None else None,
-                salience=72,
+                salience=max(72, min(importance, 100)),
                 started_at=started_at,
                 ended_at=ended_at,
             )
+            self._promote_semantic_memory_from_episode(
+                episode_id=row_id,
+                source=source,
+                user_id=user_id,
+                summary=summary,
+                excerpt=excerpt,
+                tags=tags,
+                source_message_ids=[match["id"]] if match.get("id") is not None else None,
+                importance=importance,
+            )
+            return row_id
         except Exception as exc:
             logger.debug("Episode transcript backfill failed (non-fatal): %s", exc)
+            return None
 
     def _recent_episode_recall(self, user_message: str) -> str:
         """Fetch a tiny, time-biased exact-scene recall from local transcripts."""
         if not self._session_db or not _should_probe_recent_episode_recall(user_message):
             return ""
+        quote_mode = _should_request_exact_witnesses(user_message)
 
         source_filter: list[str] | None = None
         user_id_filter: str | None = None
@@ -3885,11 +5165,12 @@ class AIAgent:
                     )
                 stored_episodes.setdefault(key, episode)
 
+        recall_style = _episode_recall_style(user_message)
         selected_episodes = _select_recent_stored_episodes(
             list(stored_episodes.values()),
             user_message,
         )
-        if selected_episodes:
+        if selected_episodes and recall_style != "project":
             for episode in selected_episodes:
                 episode_id = episode.get("id")
                 if episode_id is None:
@@ -3900,6 +5181,13 @@ class AIAgent:
                     logger.debug("Episode recall marking failed (non-fatal): %s", exc)
             pattern_section = _format_episode_pattern_section(list(stored_episodes.values()), user_message)
             parts = [_format_stored_episode_recall_section(selected_episodes)]
+            if quote_mode:
+                witness_section = _format_episode_witness_section(
+                    selected_episodes,
+                    session_db=self._session_db,
+                )
+                if witness_section:
+                    parts.append(witness_section)
             if pattern_section:
                 parts.append(pattern_section)
             return "\n\n".join(part for part in parts if part)
@@ -3937,20 +5225,47 @@ class AIAgent:
             list(merged.values()),
             user_message,
         )
-        if not selected:
-            return ""
-        for match in selected:
-            self._backfill_episode_from_match(
-                match,
+        if selected:
+            for match in selected:
+                self._backfill_episode_from_match(
+                    match,
+                    source=(source_filter or [self.platform or ""])[0],
+                    user_id=user_id_filter,
+                    user_message=user_message,
+                )
+            self._prune_episode_store(
                 source=(source_filter or [self.platform or ""])[0],
                 user_id=user_id_filter,
-                user_message=user_message,
             )
-        self._prune_episode_store(
-            source=(source_filter or [self.platform or ""])[0],
-            user_id=user_id_filter,
-        )
-        return _format_recent_episode_recall_section(selected)
+            parts = [_format_recent_episode_recall_section(selected, user_message=user_message)]
+            if quote_mode:
+                witness_section = _format_transcript_witness_section(selected, user_message=user_message)
+                if witness_section:
+                    parts.append(witness_section)
+            return "\n\n".join(part for part in parts if part)
+
+        if selected_episodes:
+            for episode in selected_episodes:
+                episode_id = episode.get("id")
+                if episode_id is None:
+                    continue
+                try:
+                    self._session_db.mark_episode_recalled(int(episode_id))
+                except Exception as exc:
+                    logger.debug("Episode recall marking failed (non-fatal): %s", exc)
+            pattern_section = _format_episode_pattern_section(list(stored_episodes.values()), user_message)
+            parts = [_format_stored_episode_recall_section(selected_episodes)]
+            if quote_mode:
+                witness_section = _format_episode_witness_section(
+                    selected_episodes,
+                    session_db=self._session_db,
+                )
+                if witness_section:
+                    parts.append(witness_section)
+            if pattern_section:
+                parts.append(pattern_section)
+            return "\n\n".join(part for part in parts if part)
+        return ""
 
     def _capture_episode_memory(self, user_message: str, final_response: str) -> None:
         """Persist a compact episodic memory for salient conversational scenes."""
@@ -3981,7 +5296,9 @@ class AIAgent:
             return
 
         score = _episode_scene_score(scene, user_message)
-        if score < 60:
+        importance = _memory_scene_importance(scene, user_message)
+        effective_score = score + min(importance, 60)
+        if score < 60 and importance < 50 and effective_score < 80:
             return
 
         excerpt = _episode_scene_excerpt(scene)
@@ -4004,9 +5321,10 @@ class AIAgent:
             excerpt=excerpt,
         )
         source_message_ids = [int(msg["id"]) for msg in scene if msg.get("id") is not None]
+        witness_snippets = _episode_witness_snippets_from_scene(scene)
 
         try:
-            self._session_db.add_episode(
+            row_id = self._session_db.add_episode(
                 fingerprint=fingerprint,
                 session_id=self.session_id,
                 source=source,
@@ -4016,11 +5334,22 @@ class AIAgent:
                 search_text=search_text,
                 kind="event",
                 source_kind="turn_capture",
+                witness_snippets=witness_snippets,
                 tags=tags,
                 source_message_ids=source_message_ids,
-                salience=min(int(score), 100),
+                salience=min(max(int(score), int(importance)), 100),
                 started_at=started_at,
                 ended_at=ended_at,
+            )
+            self._promote_semantic_memory_from_episode(
+                episode_id=row_id,
+                source=source,
+                user_id=user_id,
+                summary=summary,
+                excerpt=excerpt,
+                tags=tags,
+                source_message_ids=source_message_ids,
+                importance=importance,
             )
             self._prune_episode_store(source=source, user_id=user_id)
         except Exception as exc:
@@ -7493,6 +8822,8 @@ class AIAgent:
         # Preserve the original user message (no nudge injection).
         # Honcho should receive the actual user input, not system nudges.
         original_user_message = persist_user_message if persist_user_message is not None else user_message
+        semantic_source, semantic_user_id = self._memory_scope_filters()
+        self._semantic_memory_maintenance(source=semantic_source, user_id=semantic_user_id)
 
         # Track memory nudge trigger (turn-based, checked here).
         # Skill trigger is checked AFTER the agent loop completes, based on

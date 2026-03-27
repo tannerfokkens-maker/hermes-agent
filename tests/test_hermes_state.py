@@ -278,6 +278,10 @@ class TestEpisodeStorage:
             user_id="user-1",
             summary="Tanner wrapped Leander in a blanket and they snuggled.",
             excerpt="User: I wrapped you in a blanket.\nAssistant: It felt soft and cozy.",
+            witness_snippets=[
+                "User: I wrapped you in a blanket.",
+                "Assistant: It felt soft and cozy.",
+            ],
             search_text="blanket snuggled cozy wrapped together",
             tags=["blanket", "snuggled", "cozy"],
             source_message_ids=[11, 12],
@@ -297,6 +301,10 @@ class TestEpisodeStorage:
         assert len(results) == 1
         assert results[0]["fingerprint"] == "fp-blanket-1"
         assert results[0]["summary"] == "Tanner wrapped Leander in a blanket and they snuggled."
+        assert results[0]["witness_snippets"] == [
+            "User: I wrapped you in a blanket.",
+            "Assistant: It felt soft and cozy.",
+        ]
         assert results[0]["tags"] == ["blanket", "snuggled", "cozy"]
         assert results[0]["source_message_ids"] == [11, 12]
 
@@ -404,6 +412,128 @@ class TestEpisodeStorage:
         assert deleted == 1
         assert len(remaining) == 1
         assert remaining[0]["summary"] == "Recent cozy blanket memory."
+
+
+# =========================================================================
+# Semantic memory
+# =========================================================================
+
+class TestSemanticMemory:
+    def test_add_and_search_semantic_fact(self, db):
+        db.create_session(session_id="s1", source="discord", user_id="user-1")
+
+        fact_id = db.add_semantic_fact(
+            fingerprint="semantic-blanket-pattern",
+            source="discord",
+            user_id="user-1",
+            fact_type="comfort_pattern",
+            target="comfort rituals",
+            content="Blanket, warmth, and snuggle scenes keep recurring as a source of comfort and closeness.",
+            search_text="blanket warmth snuggle comfort rituals closeness",
+            scope_label="blanket",
+            source_episode_ids=[5, 8],
+            source_message_ids=[11, 12],
+            salience=82,
+            current_turn=3,
+        )
+
+        assert isinstance(fact_id, int)
+
+        results = db.search_semantic_facts(
+            "blanket OR comfort",
+            source_filter=["discord"],
+            user_id_filter="user-1",
+        )
+
+        assert len(results) == 1
+        assert results[0]["fact_type"] == "comfort_pattern"
+        assert results[0]["scope_label"] == "blanket"
+        assert results[0]["source_episode_ids"] == [5, 8]
+        assert results[0]["source_message_ids"] == [11, 12]
+
+    def test_tick_semantic_scopes_cools_scope_and_facts(self, db):
+        db.create_session(session_id="s1", source="discord", user_id="user-1")
+
+        db.add_semantic_fact(
+            fingerprint="semantic-cooling",
+            source="discord",
+            user_id="user-1",
+            fact_type="pattern",
+            target="blanket",
+            content="Blanket scenes keep recurring.",
+            search_text="blanket scenes recurring",
+            scope_label="blanket",
+            salience=70,
+            current_turn=1,
+        )
+
+        cooled = db.tick_semantic_scopes(
+            turn=10,
+            source_filter=["discord"],
+            user_id_filter="user-1",
+            cool_turns=3,
+        )
+        rows = db.list_semantic_facts(
+            source_filter=["discord"],
+            user_id_filter="user-1",
+            status_filter=["cold"],
+        )
+
+        assert cooled == ["blanket"]
+        assert len(rows) == 1
+        assert rows[0]["status"] == "cold"
+
+    def test_rebalance_semantic_facts_cools_low_priority_hot_facts(self, db):
+        db.create_session(session_id="s1", source="discord", user_id="user-1")
+
+        db.add_semantic_fact(
+            fingerprint="semantic-high",
+            source="discord",
+            user_id="user-1",
+            fact_type="comfort_pattern",
+            target="comfort rituals",
+            content="Blanket and snuggle scenes are a reliable comfort ritual.",
+            search_text="blanket snuggle comfort ritual",
+            scope_label="blanket",
+            salience=90,
+            current_turn=2,
+        )
+        db.add_semantic_fact(
+            fingerprint="semantic-low",
+            source="discord",
+            user_id="user-1",
+            fact_type="pattern",
+            target="small talk",
+            content="Short filler chat sometimes happens.",
+            search_text="small filler chat",
+            scope_label="chat",
+            salience=10,
+            current_turn=2,
+        )
+
+        gauge = db.rebalance_semantic_facts(
+            source_filter=["discord"],
+            user_id_filter="user-1",
+            max_hot_chars=120,
+            archive_pct=50,
+            target_pct=40,
+        )
+        hot_rows = db.list_semantic_facts(
+            source_filter=["discord"],
+            user_id_filter="user-1",
+            status_filter=["hot"],
+        )
+        cold_rows = db.list_semantic_facts(
+            source_filter=["discord"],
+            user_id_filter="user-1",
+            status_filter=["cold"],
+        )
+
+        assert any(action.startswith("cooled_") for action in gauge["actions"])
+        assert len(hot_rows) == 1
+        assert hot_rows[0]["fingerprint"] == "semantic-high"
+        assert len(cold_rows) == 1
+        assert cold_rows[0]["fingerprint"] == "semantic-low"
 
 
 # =========================================================================
@@ -976,6 +1106,8 @@ class TestSchemaInit:
         )
         tables = {row[0] for row in cursor.fetchall()}
         assert "episodes" in tables
+        assert "semantic_facts" in tables
+        assert "semantic_scopes" in tables
         assert "sessions" in tables
         assert "messages" in tables
         assert "schema_version" in tables
@@ -983,7 +1115,7 @@ class TestSchemaInit:
     def test_schema_version(self, db):
         cursor = db._conn.execute("SELECT version FROM schema_version")
         version = cursor.fetchone()[0]
-        assert version == 7
+        assert version == 8
 
     def test_title_column_exists(self, db):
         """Verify the title column was created in the sessions table."""
@@ -1044,7 +1176,7 @@ class TestSchemaInit:
 
         # Verify migration
         cursor = migrated_db._conn.execute("SELECT version FROM schema_version")
-        assert cursor.fetchone()[0] == 7
+        assert cursor.fetchone()[0] == 8
 
         # Verify title column exists and is NULL for existing sessions.
         session = migrated_db.get_session("existing")
@@ -1054,6 +1186,10 @@ class TestSchemaInit:
         # Verify episode table exists after migration.
         cursor = migrated_db._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='episodes'"
+        )
+        assert cursor.fetchone() is not None
+        cursor = migrated_db._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='semantic_facts'"
         )
         assert cursor.fetchone() is not None
 
