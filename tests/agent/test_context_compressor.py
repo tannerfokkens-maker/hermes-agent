@@ -208,6 +208,50 @@ class TestSummaryPrefixNormalization:
         assert summary == f"{SUMMARY_PREFIX}\ndid work"
 
 
+class TestSummaryTemplate:
+    def test_first_compaction_prompt_includes_user_messages_and_errors_sections(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "summary"
+
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+
+        messages = [
+            {"role": "user", "content": "do something"},
+            {"role": "assistant", "content": "working on it"},
+            {"role": "user", "content": "actually use uv"},
+        ]
+
+        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
+            c._generate_summary(messages)
+
+        prompt = mock_call.call_args.kwargs["messages"][0]["content"]
+        assert "## User Messages" in prompt
+        assert "## Errors & Fixes" in prompt
+
+    def test_iterative_compaction_prompt_includes_user_messages_and_errors_sections(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "updated summary"
+
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+        c._previous_summary = "old summary"
+
+        messages = [
+            {"role": "user", "content": "do something"},
+            {"role": "assistant", "content": "working on it"},
+        ]
+
+        with patch("agent.context_compressor.call_llm", return_value=mock_response) as mock_call:
+            c._generate_summary(messages)
+
+        prompt = mock_call.call_args.kwargs["messages"][0]["content"]
+        assert "## User Messages" in prompt
+        assert "## Errors & Fixes" in prompt
+
+
 class TestCompressWithClient:
     def test_summarization_path(self):
         mock_client = MagicMock()

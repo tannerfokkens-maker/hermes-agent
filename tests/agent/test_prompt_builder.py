@@ -14,6 +14,7 @@ from agent.prompt_builder import (
     _find_hermes_md,
     _find_git_root,
     _strip_yaml_frontmatter,
+    _load_topic_notes_index,
     build_skills_system_prompt,
     build_context_files_prompt,
     CONTEXT_FILE_MAX_CHARS,
@@ -562,8 +563,17 @@ class TestBuildContextFilesPrompt:
         assert "Lowercase claude rules" in result
 
     def test_claude_md_uppercase_takes_priority(self, tmp_path):
-        (tmp_path / "CLAUDE.md").write_text("From uppercase.")
-        (tmp_path / "claude.md").write_text("From lowercase.")
+        if sys.platform == "darwin":
+            upper = tmp_path / "CLAUDE.md"
+            upper.write_text("From uppercase.")
+            result = build_context_files_prompt(cwd=str(tmp_path))
+            assert "## CLAUDE.md" in result
+            return
+
+        upper = tmp_path / "CLAUDE.md"
+        lower = tmp_path / "claude.md"
+        upper.write_text("From uppercase.")
+        lower.write_text("From lowercase.")
         result = build_context_files_prompt(cwd=str(tmp_path))
         assert "From uppercase" in result
         assert "From lowercase" not in result
@@ -801,6 +811,42 @@ class TestSkillShouldShow:
         conditions = {"fallback_for_toolsets": [], "requires_toolsets": [],
                       "fallback_for_tools": [], "requires_tools": ["terminal"]}
         assert _skill_should_show(conditions, {"terminal"}, set()) is True
+
+
+class TestTopicNotesIndex:
+    def test_empty_when_index_missing(self, monkeypatch, tmp_path):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        assert _load_topic_notes_index() == ""
+
+    def test_loads_topic_notes_index(self, monkeypatch, tmp_path):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        notes_dir = tmp_path / "hermes-data" / "notes"
+        notes_dir.mkdir(parents=True)
+        (notes_dir / "INDEX.md").write_text(
+            "# Topic Notes Index\n\n| Topic | File | Description |\n|---|---|---|\n| Test | [test.md](test.md) | hello |\n"
+        )
+        result = _load_topic_notes_index()
+        assert "Topic Notes Index" in result
+        assert "test.md" in result
+        assert "Load specific topic files" in result
+
+    def test_build_context_files_prompt_includes_topic_notes_index(self, monkeypatch, tmp_path):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        notes_dir = tmp_path / "hermes-data" / "notes"
+        notes_dir.mkdir(parents=True)
+        (notes_dir / "INDEX.md").write_text(
+            "# Topic Notes Index\n\n| Topic | File | Description |\n|---|---|---|\n| Test | [test.md](test.md) | hello |\n"
+        )
+        result = build_context_files_prompt(cwd=str(tmp_path), skip_soul=True)
+        assert "# Project Context" in result
+        assert "## Topic Notes Index" in result
+        assert "test.md" in result
 
 
 class TestBuildSkillsSystemPromptConditional:

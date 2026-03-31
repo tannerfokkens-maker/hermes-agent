@@ -551,6 +551,25 @@ def _load_cursorrules(cwd_path: Path) -> str:
     return _truncate_content(cursorrules_content, ".cursorrules")
 
 
+def _load_topic_notes_index() -> str:
+    """Load the topic notes manifest from ~/hermes-data/notes/INDEX.md when present.
+
+    This gives the agent a lightweight map of available richer-than-memory topic
+    files without loading every note into the system prompt.
+    """
+    hermes_home = Path(get_hermes_home())
+    index_path = hermes_home.parent / "hermes-data" / "notes" / "INDEX.md"
+    if not index_path.exists():
+        return ""
+    try:
+        raw = index_path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+    scanned = _scan_context_content(raw, str(index_path))
+    truncated = _truncate_content(scanned, index_path.name, max_chars=4000)
+    return f"## Topic Notes Index\n\n{truncated}\n\nUse this as a manifest of richer reference files. Load specific topic files from ~/hermes-data/notes/ only when relevant to the current conversation."
+
+
 def build_context_files_prompt(cwd: Optional[str] = None, skip_soul: bool = False) -> str:
     """Discover and load context files for the system prompt.
 
@@ -581,6 +600,10 @@ def build_context_files_prompt(cwd: Optional[str] = None, skip_soul: bool = Fals
     )
     if project_context:
         sections.append(project_context)
+
+    topic_notes_index = _load_topic_notes_index()
+    if topic_notes_index:
+        sections.append(topic_notes_index)
 
     # SOUL.md from HERMES_HOME only — skip when already loaded as identity
     if not skip_soul:

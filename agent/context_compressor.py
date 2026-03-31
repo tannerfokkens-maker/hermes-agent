@@ -290,6 +290,12 @@ Update the summary using this exact structure. PRESERVE all existing information
 ## Key Decisions
 [Important technical decisions and why they were made]
 
+## User Messages
+[Preserve ALL user requests, corrections, and preferences verbatim or near-verbatim. These are the primary source of truth. Include exact quotes where the user specified constraints or changed direction.]
+
+## Errors & Fixes
+[Specific errors encountered and how they were resolved. Include error messages, root causes, and the fix applied. Separate from general progress — these are reference material for avoiding repeated mistakes.]
+
 ## Relevant Files
 [Files read, modified, or created — with brief note on each. Accumulate across compactions.]
 
@@ -297,7 +303,7 @@ Update the summary using this exact structure. PRESERVE all existing information
 [What needs to happen next to continue the work]
 
 ## Critical Context
-[Any specific values, error messages, configuration details, or data that would be lost without explicit preservation]
+[Any specific values, configuration details, or data that would be lost without explicit preservation]
 
 Target ~{summary_budget} tokens. Be specific — include file paths, command outputs, error messages, and concrete values rather than vague descriptions.
 
@@ -328,6 +334,12 @@ Use this exact structure:
 ## Key Decisions
 [Important technical decisions and why they were made]
 
+## User Messages
+[Preserve ALL user requests, corrections, and preferences verbatim or near-verbatim. These are the primary source of truth. Include exact quotes where the user specified constraints or changed direction.]
+
+## Errors & Fixes
+[Specific errors encountered and how they were resolved. Include error messages, root causes, and the fix applied. Separate from general progress.]
+
 ## Relevant Files
 [Files read, modified, or created — with brief note on each]
 
@@ -335,7 +347,7 @@ Use this exact structure:
 [What needs to happen next to continue the work]
 
 ## Critical Context
-[Any specific values, error messages, configuration details, or data that would be lost without explicit preservation]
+[Any specific values, configuration details, or data that would be lost without explicit preservation]
 
 Target ~{summary_budget} tokens. Be specific — include file paths, command outputs, error messages, and concrete values rather than vague descriptions. The goal is to prevent the next assistant from repeating work or losing important details.
 
