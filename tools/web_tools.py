@@ -74,7 +74,7 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = _load_web_config().get("backend", "").lower().strip()
-    if configured in ("parallel", "firecrawl", "tavily"):
+    if configured in ("parallel", "firecrawl", "tavily", "crawl4ai", "duckduckgo", "ddg"):
         return configured
 
     # Fallback for manual / legacy config — use whichever key is present.
@@ -743,6 +743,37 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             _debug.save()
             return result_json
 
+        if backend in ("crawl4ai", "duckduckgo", "ddg"):
+            if backend == "crawl4ai":
+                # crawl4ai doesn't support search — fall through to DDG
+                pass
+            # DuckDuckGo free search — no API key needed
+            try:
+                from ddgs import DDGS
+            except ImportError:
+                error_msg = "Error searching web: ddgs not installed — run: pip install ddgs"
+                debug_call_data["error"] = error_msg
+                _debug.log_call("web_search_tool", debug_call_data)
+                _debug.save()
+                return json.dumps({"error": error_msg, "success": False})
+            logger.info("DuckDuckGo search: '%s' (limit: %d)", query, limit)
+            raw_results = list(DDGS().text(query, max_results=limit))
+            web_results = [
+                {
+                    "title": r.get("title", ""),
+                    "url": r.get("href", ""),
+                    "description": r.get("body", ""),
+                }
+                for r in raw_results
+            ]
+            response_data = {"success": True, "data": {"web": web_results}}
+            debug_call_data["results_count"] = len(web_results)
+            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+            debug_call_data["final_response_size"] = len(result_json)
+            _debug.log_call("web_search_tool", debug_call_data)
+            _debug.save()
+            return result_json
+
         logger.info("Searching the web for: '%s' (limit: %d)", query, limit)
 
         response = _get_firecrawl_client().search(
@@ -815,6 +846,48 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         return json.dumps({"error": error_msg}, ensure_ascii=False)
 
 
+async def _crawl4ai_extract(urls: List[str]) -> List[Dict[str, Any]]:
+    """Extract content from URLs using crawl4ai (local, no API key needed).
+
+    Returns a list of result dicts matching the structure expected by the
+    LLM post-processing pipeline (url, title, content, metadata).
+    """
+    try:
+        from crawl4ai import AsyncWebCrawler
+    except ImportError:
+        return [{"url": u, "title": "", "content": "", "error": "crawl4ai not installed — run: pip install crawl4ai"} for u in urls]
+
+    from tools.interrupt import is_interrupted
+    results = []
+    async with AsyncWebCrawler(verbose=False) as crawler:
+        for url in urls:
+            if is_interrupted():
+                results.append({"url": url, "title": "", "content": "", "error": "Interrupted"})
+                continue
+            try:
+                result = await crawler.arun(url=url)
+                if result.success:
+                    content = result.markdown or ""
+                    title = result.metadata.get("title", "") if result.metadata else ""
+                    results.append({
+                        "url": url,
+                        "title": title,
+                        "content": content,
+                        "raw_content": content,
+                        "metadata": {"sourceURL": url, "title": title},
+                    })
+                else:
+                    results.append({
+                        "url": url,
+                        "title": "",
+                        "content": "",
+                        "error": result.error_message or "crawl4ai extraction failed",
+                    })
+            except Exception as e:
+                results.append({"url": url, "title": "", "content": "", "error": str(e)})
+    return results
+
+
 async def web_extract_tool(
     urls: List[str], 
     format: str = None, 
@@ -880,7 +953,9 @@ async def web_extract_tool(
         else:
             backend = _get_backend()
 
-            if backend == "parallel":
+            if backend == "crawl4ai":
+                results = await _crawl4ai_extract(safe_urls)
+            elif backend == "parallel":
                 results = await _parallel_extract(safe_urls)
             elif backend == "tavily":
                 logger.info("Tavily extract: %d URL(s)", len(safe_urls))

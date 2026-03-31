@@ -777,6 +777,15 @@ def _to_async_client(sync_client, model: str):
         async_kwargs["default_headers"] = copilot_default_headers()
     elif "api.kimi.com" in base_lower:
         async_kwargs["default_headers"] = {"User-Agent": "KimiCLI/1.0"}
+    # For local endpoints, use a dedicated async httpx client with generous timeouts
+    # and no connection reuse to avoid stale-connection disconnects on slow local models.
+    _is_local = any(h in base_lower for h in ("localhost", "127.0.0.1", "0.0.0.0"))
+    if _is_local:
+        import httpx as _httpx
+        async_kwargs["http_client"] = _httpx.AsyncClient(
+            timeout=_httpx.Timeout(connect=10.0, read=300.0, write=300.0, pool=300.0),
+            limits=_httpx.Limits(max_keepalive_connections=0),
+        )
     return AsyncOpenAI(**async_kwargs), model
 
 
@@ -899,7 +908,19 @@ def resolve_provider_client(
                 )
                 return None, None
             final_model = model or _read_main_model() or "gpt-4o-mini"
-            client = OpenAI(api_key=custom_key, base_url=custom_base)
+            # Use a dedicated httpx client with generous timeouts for local endpoints
+            # (e.g. LM Studio). Default connection pooling reuses stale connections
+            # which causes immediate disconnects on slow local models.
+            _is_local = any(h in custom_base for h in ("localhost", "127.0.0.1", "0.0.0.0"))
+            if _is_local:
+                import httpx as _httpx
+                _http_client = _httpx.Client(
+                    timeout=_httpx.Timeout(connect=10.0, read=300.0, write=300.0, pool=300.0),
+                    limits=_httpx.Limits(max_keepalive_connections=0),  # no connection reuse
+                )
+                client = OpenAI(api_key=custom_key, base_url=custom_base, http_client=_http_client)
+            else:
+                client = OpenAI(api_key=custom_key, base_url=custom_base)
             return (_to_async_client(client, final_model) if async_mode
                     else (client, final_model))
         # Try custom first, then codex, then API-key providers

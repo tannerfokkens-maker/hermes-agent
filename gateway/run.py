@@ -2533,9 +2533,14 @@ class GatewayRunner:
             # Emit agent:end hook
             await self.hooks.emit("agent:end", {
                 **hook_ctx,
-                "response": (response or "")[:500],
+                "response": (response or "")[:2000],
             })
-            
+
+            # Strip followup signals from response before sending to user
+            import re as _re
+            if response:
+                response = _re.sub(r"\s*<!--followup:.*?-->", "", response, flags=_re.IGNORECASE | _re.DOTALL).strip()
+
             # Check for pending process watchers (check_interval on background processes)
             try:
                 from tools.process_registry import process_registry

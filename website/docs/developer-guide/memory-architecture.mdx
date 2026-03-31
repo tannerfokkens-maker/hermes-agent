@@ -1,0 +1,415 @@
+---
+sidebar_position: 9
+title: "Memory Architecture"
+description: "A clear map of Hermes memory layers, fork-specific expansions, and the rationale behind each subsystem"
+---
+
+# Memory Architecture
+
+This page explains the **actual layered memory architecture** of this Hermes fork.
+
+The page itself is intentionally structured for fast understanding:
+
+- overview first
+- stack second
+- read/write flows next
+- base-vs-fork differences made explicit
+- rationale and weaknesses called out directly
+
+The goal is clarity, not metaphor. Hermes memory is now a **stack of stores and retrieval layers**, each with a different job.
+
+:::info Scope
+This page distinguishes between:
+
+- <span className="memoryBadge memoryBadge--base">Base Hermes</span> functionality already present in upstream Hermes
+- <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span> functionality added locally on top of it
+- <span className="memoryBadge memoryBadge--adjacent">Adjacent Subsystem</span> systems that influence memory but are not the core runtime ladder
+:::
+
+<div className="memoryLegend">
+  <span className="memoryBadge memoryBadge--base">Base Hermes</span>
+  <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+  <span className="memoryBadge memoryBadge--adjacent">Adjacent Subsystem</span>
+</div>
+
+## Executive Summary
+
+Hermes memory now behaves like a composed state architecture:
+
+1. **Frozen durable memory** provides always-on facts.
+2. **Session/transcript search** provides historical recall.
+3. **Honcho** provides semantic user/relationship gist.
+4. **Recent episode recall** provides concrete scene retrieval.
+5. **Episode store** preserves salient moments with witnesses.
+6. **Semantic fact memory** promotes stable patterns, plans, and preferences.
+7. **Maintenance and consolidation** keeps the whole system from bloating or becoming stale.
+
+The key design choice is:
+
+> No single memory layer is asked to do everything.
+
+That is the same reason well-structured React apps separate:
+
+- canonical state
+- derived render state
+- ephemeral UI state
+- background effects
+
+## Design Goals
+
+| Goal | Applied here | Why it matters |
+| --- | --- | --- |
+| **Single source of truth** | `state.db` is the durable local source for sessions, messages, episodes, and semantic facts | Prevents memory drift across multiple ad hoc stores |
+| **Derived prompt views** | Prompt sections are assembled per-turn from the underlying stores instead of being re-saved in many formats | Reduces stale or contradictory prompt memory |
+| **Clear read path vs write path** | User turn → recall selection → prompt injection; completed turn → episode capture → semantic promotion → maintenance | Makes the memory pipeline debuggable |
+| **Minimal hot context** | Only the smallest useful slices are injected into the prompt | Protects context window and cache behavior |
+| **Composition over monolith** | Persistent memory, episodic memory, semantic memory, and Honcho each do one job | More human-like and easier to tune |
+| **Separate maintenance effects** | Consolidation, pruning, cooling, and journaling happen off the main read path | Keeps runtime memory retrieval fast and predictable |
+
+## The Stack At A Glance
+
+<div className="memoryStackGrid">
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--base">Base Hermes</span>
+      <strong>Persistent Memory Files</strong>
+    </div>
+    <p><code>MEMORY.md</code> and <code>USER.md</code> are frozen into the system prompt at session start.</p>
+    <p className="memoryWhy"><strong>Why:</strong> keep critical facts always available without a lookup.</p>
+  </div>
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--base">Base Hermes</span>
+      <strong>Session Search</strong>
+    </div>
+    <p>SQLite + FTS search over prior conversations for “did we discuss X?” style recall.</p>
+    <p className="memoryWhy"><strong>Why:</strong> durable long-range lookup beyond the active prompt.</p>
+  </div>
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--base">Base Hermes</span>
+      <strong>Honcho Semantic Gist</strong>
+    </div>
+    <p>Cross-session semantic user/relationship modeling for generalized profile and continuity context.</p>
+    <p className="memoryWhy"><strong>Why:</strong> relationship understanding needs semantic abstraction, not just quotes.</p>
+  </div>
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+      <strong>Recent Episode Recall</strong>
+    </div>
+    <p>Time-biased transcript and episode retrieval for prompts like “remember when we did X yesterday?”</p>
+    <p className="memoryWhy"><strong>Why:</strong> raw FTS alone was too broad and too topic-fragile.</p>
+  </div>
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+      <strong>Episode Store</strong>
+    </div>
+    <p>Salient scenes are stored with summary, excerpt, tags, salience, timestamps, and source message IDs.</p>
+    <p className="memoryWhy"><strong>Why:</strong> human-like recall needs scene memory, not only facts.</p>
+  </div>
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+      <strong>Quote Witnesses</strong>
+    </div>
+    <p>Episodes can preserve exact user/assistant lines for quote-style recall.</p>
+    <p className="memoryWhy"><strong>Why:</strong> paraphrase-only memory felt weak and “unhuman” for past-conversation questions.</p>
+  </div>
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+      <strong>Semantic Facts</strong>
+    </div>
+    <p>Typed durable facts for preferences, plans, patterns, routines, and care/comfort themes.</p>
+    <p className="memoryWhy"><strong>Why:</strong> some things should survive as generalized knowledge, not only scenes.</p>
+  </div>
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+      <strong>Scope Cooling + Pressure Management</strong>
+    </div>
+    <p>Hot/cold semantic scopes, rebalancing, and stale-episode pruning keep memory bounded and relevant.</p>
+    <p className="memoryWhy"><strong>Why:</strong> without decay, memory turns into a dump instead of a system.</p>
+  </div>
+  <div className="memoryCard">
+    <div className="memoryCardHeader">
+      <span className="memoryBadge memoryBadge--adjacent">Adjacent Subsystem</span>
+      <strong>Dreams + Journaling</strong>
+    </div>
+    <p>Nightly consolidation and daily reflective narrative sit beside the runtime ladder.</p>
+    <p className="memoryWhy"><strong>Why:</strong> they support consolidation and narrative continuity, but are not the main read path.</p>
+  </div>
+</div>
+
+## Read Path: How Memory Enters A Turn
+
+```mermaid
+flowchart TD
+    A[New user turn] --> B{Concrete memory cue?}
+    B -->|Yes| C[Recent episode recall]
+    B -->|No| D[Semantic memory lookup]
+    C --> E[Stored episodes]
+    C --> F[Transcript backfill search]
+    E --> G[Optional quote witnesses]
+    F --> H[Optional transcript witnesses]
+    D --> I[Typed semantic facts]
+    D --> J[Episode-derived semantic fallback]
+    I --> K[Prompt assembly]
+    J --> K
+    G --> K
+    H --> K
+    K --> L[Honcho relevant gist]
+    L --> M[Frozen MEMORY.md / USER.md already in system prompt]
+    M --> N[Model sees a layered memory view]
+```
+
+### Why the read path looks like this
+
+- **Concrete scene questions** should prefer episodes and witnesses.
+- **Broader reflective questions** should prefer semantic memory.
+- **Relationship/profile context** should come from Honcho, not from transcript snippets.
+- **Always-on critical facts** should stay in frozen persistent memory.
+
+If one subsystem handled all of these, it would either:
+
+- bloat the prompt
+- miss scene-level detail
+- or flatten everything into generic summaries
+
+## Write Path: How Memory Gets Created
+
+```mermaid
+flowchart TD
+    A[Turn completes] --> B[Select salient scene from recent messages]
+    B --> C[Score scene importance]
+    C --> D{Store as episode?}
+    D -->|No| E[Discard / keep only in transcript history]
+    D -->|Yes| F[Write episode row]
+    F --> G[Store witness snippets]
+    F --> H[Promote semantic facts if warranted]
+    H --> I[Preferences / plans / patterns / care themes]
+    I --> J[Scope cooling + pressure maintenance]
+    F --> K[Stale-episode pruning]
+```
+
+### Why the write path is separate
+
+The separation is intentional:
+
+- **read path**: retrieve the smallest useful memory slice for the current turn
+- **write path**: capture, consolidate, cool, and prune in the background
+
+That makes failures easier to reason about:
+
+- “why didn’t the model see this?”
+- versus
+- “why was this never stored well in the first place?”
+
+## Base Hermes vs Expanded Fork
+
+| Subsystem | Status | What it does | Why it exists | Why it was not enough alone |
+| --- | --- | --- | --- | --- |
+| `MEMORY.md` / `USER.md` | <span className="memoryBadge memoryBadge--base">Base Hermes</span> | Small always-on fact stores | Keep critical facts in-context every session | Too small and too static for scene recall |
+| Session search | <span className="memoryBadge memoryBadge--base">Base Hermes</span> | Full-text search over historical sessions | Long-range retrieval | Too effortful and too coarse for natural runtime recall |
+| Honcho | <span className="memoryBadge memoryBadge--base">Base Hermes</span> | Cross-session semantic user/relationship modeling | Relationship gist and continuity | Flattened emotionally meaningful scenes too aggressively |
+| Recent episode recall | <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span> | Time-biased recall of concrete scenes | “Remember when we did X yesterday?” behavior | Needed because general semantic gist was not enough |
+| Episode store | <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span> | Durable scene memory with timestamps and tags | Preserve autobiographical moments | Transcript search alone was too brittle |
+| Quote witnesses | <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span> | Exact recalled snippets from source lines | Better “what did we say?” behavior | Summaries alone felt inhuman |
+| Typed semantic facts | <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span> | Preferences, plans, patterns, routines, care themes | Stable generalization from repeated or important scenes | Episodes alone do not create durable general knowledge |
+| Scope cooling / pressure | <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span> | Hot/cold semantic balancing and decay | Keep semantic memory bounded and relevant | Without this, semantic memory would only grow |
+| Importance scoring | <span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span> | Generic heuristics for what should stick | Capture what matters without hardcoding specific interests | Needed to preserve plans/preferences/projects from one-off mentions |
+| Dream consolidation | <span className="memoryBadge memoryBadge--adjacent">Adjacent Subsystem</span> | Nightly memory maintenance and promotion | Long-horizon semantic cleanup | Not wired deeply enough into the new episode store yet |
+| Daily journaling | <span className="memoryBadge memoryBadge--adjacent">Adjacent Subsystem</span> | Reflective narrative layer | Captures meaning and day-shape | Not the same as runtime retrieval |
+
+## What Was Added In This Fork
+
+### 1. Time-biased episodic recall
+
+<span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+
+Hermes now recognizes prompts like:
+
+- “remember when we… yesterday?”
+- “what did we say last week?”
+- “look up when I’m moving”
+
+and routes them into a recent-episode retrieval path instead of generic semantic memory.
+
+**Why this was done**
+
+Because human memory questions are often:
+
+- temporal
+- scene-specific
+- phrased in ordinary language
+
+The base memory stack could search, but it did not feel like natural episodic recall.
+
+### 2. First-class episode storage
+
+<span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+
+Salient scenes are stored with:
+
+- summary
+- excerpt
+- search text
+- salience
+- timestamps
+- tags
+- source message IDs
+- witness snippets
+
+**Why this was done**
+
+This is the core move from “memory-flavored search” to “autobiographical scene memory.”
+
+### 3. Quote witnesses
+
+<span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+
+Quote-style prompts can now surface exact prior lines instead of only paraphrases.
+
+**Why this was done**
+
+People often experience memory as:
+
+- gist sometimes
+- exact remembered phrasing sometimes
+
+Without witness lines, the system could only say “something like that happened,” which felt weak.
+
+### 4. Semantic fact promotion
+
+<span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+
+Repeated or important scenes can promote into typed semantic memory such as:
+
+- preference
+- plan
+- comfort pattern
+- care pattern
+- routine
+
+**Why this was done**
+
+Humans do not only remember scenes. They abstract them into:
+
+- “this person likes X”
+- “this plan matters later”
+- “this kind of thing helps”
+
+That abstraction layer was underpowered before.
+
+### 5. Importance scoring
+
+<span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+
+New memories are no longer captured only because of narrow hand-coded topics. They now score for:
+
+- explicit preference
+- future commitment
+- temporal detail
+- specificity
+- emotional weight
+- meaningful user-facing outcome
+- repeated reinforcement
+- penalties for tool chatter / internal artifacts
+
+**Why this was done**
+
+This is the mechanism that lets:
+
+- Chipotle preferences
+- moving plans
+- project outcomes
+- caring/embarrassing scenes
+
+stick for general reasons rather than topic-specific hacks.
+
+### 6. Semantic maintenance
+
+<span className="memoryBadge memoryBadge--fork">Expanded In This Fork</span>
+
+Semantic facts now have:
+
+- scopes
+- hot/cold state
+- recency reinforcement
+- rebalancing
+- pressure management
+
+**Why this was done**
+
+Durable semantic memory needs lifecycle management. Otherwise every fact becomes permanently “hot,” which ruins prompt quality.
+
+## Why This Is More Human-Like
+
+This stack maps onto human memory surprisingly well:
+
+| Human analogue | Hermes layer |
+| --- | --- |
+| Working memory | Current conversation + provider continuity |
+| Episodic memory | Episode store + recent transcript recall |
+| Exact recall / quoted memory | Witness snippets |
+| Semantic memory | Typed semantic facts + persistent memory files |
+| Relationship model | Honcho |
+| Reflection / consolidation | Journaling + dream consolidation |
+
+The architecture is not literally human cognition, but the **shape** is much closer than “one memory file + search.”
+
+## Why Not Collapse Everything Into One Store?
+
+Because different memory problems conflict with each other.
+
+If you optimize one store for:
+
+- exact quotes
+- stable facts
+- relationship gist
+- long-range search
+- prompt efficiency
+
+you end up bad at all of them.
+
+The layered design exists because each kind of memory has different requirements:
+
+- quotes want provenance
+- semantic facts want abstraction
+- Honcho wants generalization
+- the prompt wants brevity
+
+## What Still Remains Weak
+
+No stone unturned means being explicit about the current limits:
+
+- Older conversations are still only as good as what was captured or backfilled.
+- Journaling, dreams, episodes, Honcho, and semantic facts are not yet one fully unified consolidation pipeline.
+- Long-range archival quote retrieval is still weaker than recent-scene quote retrieval.
+- Forgetting is policy-driven, not truly human-like.
+- Confidence is weak: the system does not yet naturally express uncertainty like “I think that was last week.”
+- Some real-world misses are still write-quality problems, not retrieval-ranking problems.
+
+## The Mental Model To Keep
+
+Think of this memory system as a layered set of responsibilities:
+
+- **persistent stores** hold the durable truth
+- **retrieval layers** decide what kind of memory is relevant right now
+- **promotion layers** turn repeated or important scenes into generalized knowledge
+- **maintenance layers** keep the whole system bounded and relevant
+
+That is why the architecture is understandable now:
+
+it is no longer “one magical memory blob.”
+
+It is a composed memory system.
+
+## Related Docs
+
+- [Persistent Memory](../user-guide/features/memory.md)
+- [Honcho Memory](../user-guide/features/honcho.md)
+- [Session Storage](./session-storage.md)
+- [Context Compression & Prompt Caching](./context-compression-and-caching.md)

@@ -128,6 +128,7 @@ const sidebars: SidebarsConfig = {
         'developer-guide/adding-providers',
         'developer-guide/prompt-assembly',
         'developer-guide/context-compression-and-caching',
+        'developer-guide/memory-architecture',
         'developer-guide/gateway-internals',
         'developer-guide/session-storage',
         'developer-guide/tools-runtime',

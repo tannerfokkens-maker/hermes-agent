@@ -8,6 +8,10 @@ description: "How Hermes Agent remembers across sessions — MEMORY.md, USER.md,
 
 Hermes Agent has bounded, curated memory that persists across sessions. This lets it remember your preferences, your projects, your environment, and things it has learned.
 
+:::tip
+For the full layered view of how memory works in this fork — including episodic recall, quote witnesses, semantic fact promotion, and the rationale behind each layer — see [Memory Architecture](/docs/developer-guide/memory-architecture).
+:::
+
 ## How It Works
 
 Two files make up the agent's memory:

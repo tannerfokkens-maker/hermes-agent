@@ -50,6 +50,27 @@ _LOCK_DIR = _hermes_home / "cron"
 _LOCK_FILE = _LOCK_DIR / ".tick.lock"
 
 
+def _load_fallback_model() -> dict | None:
+    """Load fallback model config from config.yaml.
+
+    Cron jobs historically ran with a fixed provider, but when a fallback_model
+    is configured we can still hand it to AIAgent so provider-level failures
+    (like Anthropic 429s) switch once to the configured backup route.
+    """
+    try:
+        import yaml as _y
+        cfg_path = _hermes_home / "config.yaml"
+        if cfg_path.exists():
+            with open(cfg_path, encoding="utf-8") as _f:
+                cfg = _y.safe_load(_f) or {}
+            fb = cfg.get("fallback_model", {}) or {}
+            if fb.get("provider") and fb.get("model"):
+                return fb
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_origin(job: dict) -> Optional[dict]:
     """Extract origin info from a job, preserving any extra routing metadata."""
     origin = job.get("origin")
@@ -417,6 +438,8 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             },
         )
 
+        fallback_model = _load_fallback_model()
+
         agent = AIAgent(
             model=turn_route["model"],
             api_key=turn_route["runtime"].get("api_key"),
@@ -432,6 +455,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             providers_ignored=pr.get("ignore"),
             providers_order=pr.get("order"),
             provider_sort=pr.get("sort"),
+            fallback_model=fallback_model,
             disabled_toolsets=["cronjob", "messaging", "clarify"],
             quiet_mode=True,
             platform="cron",

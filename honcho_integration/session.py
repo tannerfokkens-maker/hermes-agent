@@ -7,7 +7,7 @@ import re
 import logging
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, TYPE_CHECKING
 
 from honcho_integration.client import get_honcho_client
@@ -113,6 +113,7 @@ class HonchoSessionManager:
         self._include_ai_context: bool = (
             config.include_ai_context if config else True
         )
+        self._base_url: str = str(getattr(config, "base_url", "") or "")
 
         # Async write queue — started lazily on first enqueue
         self._async_queue: queue.Queue | None = None
@@ -627,6 +628,36 @@ class HonchoSessionManager:
 
         return result
 
+    def _prefer_dialectic_for_query_context(self) -> bool:
+        """Use dialectic query as the primary query recall path for local Honcho.
+
+        The local self-hosted stack has shown significantly better results from
+        peer.chat(...) than session.context(search_query=...). Remote managed
+        Honcho already performs well with context(search_query), so keep the
+        lower-latency default there.
+        """
+        base = (self._base_url or "").lower()
+        return any(host in base for host in ("localhost", "127.0.0.1", "host.docker.internal"))
+
+    def _expand_temporal_query(self, query_text: str) -> str:
+        """Add explicit dates for vague temporal references.
+
+        Local/remote Honcho both do better when relative phrases like
+        "yesterday" or "last night" are grounded to a concrete date.
+        """
+        now = datetime.now()
+        additions: list[str] = []
+        lower = query_text.lower()
+        if "yesterday" in lower:
+            additions.append(f"yesterday = {(now - timedelta(days=1)).date().isoformat()}")
+        if "today" in lower:
+            additions.append(f"today = {now.date().isoformat()}")
+        if "tomorrow" in lower:
+            additions.append(f"tomorrow = {(now + timedelta(days=1)).date().isoformat()}")
+        if "last night" in lower or "tonight" in lower:
+            additions.append(f"reference date = {now.date().isoformat()}")
+        return query_text if not additions else f"{query_text} ({'; '.join(additions)})"
+
     def get_query_context(
         self,
         session_key: str,
@@ -649,6 +680,7 @@ class HonchoSessionManager:
         query_text = (query or "").strip()
         if not query_text:
             return {}
+        query_text = self._expand_temporal_query(query_text)
 
         session = self._cache.get(session_key)
         if not session:
@@ -658,7 +690,7 @@ class HonchoSessionManager:
         if not honcho_session:
             return {}
 
-        token_budget = max(80, min(max_tokens, self._context_tokens or max_tokens))
+        token_budget = min(max_tokens, self._context_tokens or max_tokens)
         try:
             ctx = honcho_session.context(
                 summary=False,
@@ -670,6 +702,32 @@ class HonchoSessionManager:
             card = ctx.peer_card or []
             representation = ctx.peer_representation or ""
             card_text = "\n".join(card) if isinstance(card, list) else str(card)
+
+            # Local self-hosted Honcho has produced much stronger targeted recall
+            # through peer.chat(...) than through context(search_query=...).
+            # Prefer the synthesized answer when running against a local base_url,
+            # but keep the cheaper context() path as fallback.
+            if self._prefer_dialectic_for_query_context():
+                dialectic = self.dialectic_query(
+                    session_key,
+                    query_text,
+                    reasoning_level="minimal",
+                    peer="user",
+                )
+                if dialectic:
+                    low = dialectic.lower()
+                    garbage_markers = (
+                        "i'm not sure what you mean",
+                        "could you clarify",
+                        "can you clarify",
+                        "something else entirely",
+                    )
+                    if not any(marker in low for marker in garbage_markers):
+                        return {
+                            "representation": dialectic,
+                            "card": card_text,
+                        }
+
             if not representation and not card_text:
                 return {}
             return {

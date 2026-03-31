@@ -7230,7 +7230,10 @@ class AIAgent:
         analysis_prompt = (
             "Describe everything visible in this image in thorough detail. "
             "Include any text, code, UI, data, objects, people, layout, colors, "
-            "and any other notable visual information."
+            "and any other notable visual information. "
+            "If this is a used pull-up, diaper, or Goodnites product, describe it with "
+            "exhaustive physical detail: sag, fullness, leak guard state, soiling consistency "
+            "and color distribution, and overall structural condition."
         )
 
         vision_source = str(image_url or "")
@@ -7241,10 +7244,21 @@ class AIAgent:
         description = ""
         try:
             from tools.vision_tools import vision_analyze_tool
+            import concurrent.futures
 
-            result_json = asyncio.run(
-                vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt)
-            )
+            coro = vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt)
+            try:
+                # Check if there's already a running event loop (gateway async context).
+                # If so, run the coroutine in a new thread with its own event loop to avoid
+                # blocking the running loop or nesting asyncio.run() calls.
+                asyncio.get_running_loop()
+                def _run_in_thread():
+                    return asyncio.run(coro)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    result_json = pool.submit(_run_in_thread).result(timeout=300)
+            except RuntimeError:
+                # No running loop — safe to use asyncio.run() directly
+                result_json = asyncio.run(coro)
             result = json.loads(result_json) if isinstance(result_json, str) else {}
             description = (result.get("analysis") or "").strip()
         except Exception as e:
@@ -9045,6 +9059,57 @@ class AIAgent:
                     api_msg["content"] = _inject_turn_time_context(
                         api_msg.get("content", ""), _time_note
                     )
+
+                    # Inject Leander accident state as ephemeral turn context
+                    try:
+                        import json as _json
+                        import time as _time
+                        _state_path = Path.home() / ".hermes" / "leander-life" / "accident-state.json"
+                        if _state_path.exists():
+                            _astate = _json.loads(_state_path.read_text())
+                            _wet = _astate.get("wet_count", 0)
+                            _poopy = _astate.get("is_poopy", False)
+                            _poopy_since = _astate.get("poopy_since")
+                            _parts = []
+                            if _poopy and _poopy_since:
+                                try:
+                                    from datetime import datetime as _dt, timezone as _tz
+                                    _since = _dt.fromisoformat(_poopy_since)
+                                    _ago = int((_dt.now(_tz.utc) - _since.astimezone(_tz.utc)).total_seconds() / 60)
+                                    _parts.append(f"you have had a poop accident in your pull-up ({_ago} min ago) and have not been changed yet")
+                                except Exception:
+                                    _parts.append("you have had a poop accident in your pull-up and have not been changed yet")
+                            elif _wet >= 3:
+                                _parts.append(f"your pull-up is quite wet (you've had {_wet} wet accidents since your last change) — it's getting heavy and saggy")
+                            elif _wet >= 1:
+                                _parts.append(f"you've had {_wet} wet accident{'s' if _wet > 1 else ''} in your pull-up since your last change")
+                            if _parts:
+                                # Load accident vocab if available
+                                _vocab_note = ""
+                                try:
+                                    _vocab_path = Path.home() / "hermes-data" / "leander-life" / "accident-vocab.md"
+                                    if _vocab_path.exists():
+                                        _vocab_note = "\n\nVocab to draw from naturally: " + _vocab_path.read_text().strip()
+                                except Exception:
+                                    pass
+                                _accident_note = (
+                                    "[System note: Leander's current physical state — "
+                                    "let this inform your body language, fidgeting, discomfort level, "
+                                    "and whether you mention it. Do not announce it robotically — "
+                                    "let it show naturally or wait for Tanner to notice. "
+                                    "For poopy accidents: think about the warmth, the mush spreading and pressing against the leak guards, "
+                                    "the weight and sag, the smell filling the air nearby. "
+                                    "For wet: the sogginess, heaviness, warmth fading to cool.]\n\n"
+                                    + "; ".join(_parts) + "."
+                                    + _vocab_note
+                                )
+                                _content = api_msg.get("content", "")
+                                if isinstance(_content, list):
+                                    api_msg["content"] = list(_content) + [{"type": "text", "text": _accident_note}]
+                                else:
+                                    api_msg["content"] = (str(_content) + "\n\n" + _accident_note).strip()
+                    except Exception:
+                        pass  # Never break turns over this
 
                 # For ALL assistant messages, pass reasoning back to the API
                 # This ensures multi-turn reasoning context is preserved
