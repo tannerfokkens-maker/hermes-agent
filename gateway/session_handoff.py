@@ -10,11 +10,6 @@ from typing import List, Dict, Any, Optional
 
 from hermes_constants import get_hermes_home
 
-try:
-    from agent.auxiliary_client import call_llm
-except ImportError:
-    call_llm = None  # type: ignore[assignment]
-
 logger = logging.getLogger(__name__)
 
 _HANDOFF_DIR = get_hermes_home() / "session-handoff"
@@ -82,7 +77,8 @@ def generate_handoff_summary(
     prompt = HANDOFF_SUMMARY_PROMPT.format(transcript=serialized)
 
     try:
-        response = call_llm(
+        import agent.auxiliary_client as _aux
+        response = _aux.call_llm(
             task="session_handoff",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,

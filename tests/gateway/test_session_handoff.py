@@ -23,8 +23,7 @@ class TestGenerateHandoffSummary:
             {"role": "assistant", "content": "Sure, I'll start with the topic notes system"},
         ]
 
-        import gateway.session_handoff as _mod
-        with patch.object(_mod, "call_llm", return_value=mock_response):
+        with patch("agent.auxiliary_client.call_llm", return_value=mock_response):
             result = generate_handoff_summary(transcript)
 
         assert "Conversation Throughline" in result
@@ -43,10 +42,7 @@ class TestGenerateHandoffSummary:
             {"role": "user", "content": "hello"},
             {"role": "assistant", "content": "hi there"},
         ]
-        import gateway.session_handoff as _mod
-        with patch.object(
-            _mod, "call_llm", side_effect=Exception("LLM down")
-        ):
+        with patch("agent.auxiliary_client.call_llm", side_effect=Exception("LLM down")):
             result = generate_handoff_summary(transcript)
         assert result is None
 
@@ -331,8 +327,7 @@ class TestHandoffEndToEnd:
             "## Conversation Throughline\nBuilding topic notes"
         )
 
-        import gateway.session_handoff as _mod
-        with patch.object(_mod, "call_llm", return_value=mock_response):
+        with patch("agent.auxiliary_client.call_llm", return_value=mock_response):
             summary = generate_handoff_summary(transcript)
 
         assert summary is not None
