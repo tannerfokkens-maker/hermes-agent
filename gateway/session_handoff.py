@@ -10,6 +10,11 @@ from typing import List, Dict, Any, Optional
 
 from hermes_constants import get_hermes_home
 
+try:
+    from agent.auxiliary_client import call_llm
+except ImportError:
+    call_llm = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 _HANDOFF_DIR = get_hermes_home() / "session-handoff"
@@ -77,7 +82,6 @@ def generate_handoff_summary(
     prompt = HANDOFF_SUMMARY_PROMPT.format(transcript=serialized)
 
     try:
-        from agent.auxiliary_client import call_llm
         response = call_llm(
             task="session_handoff",
             messages=[{"role": "user", "content": prompt}],
@@ -130,3 +134,34 @@ def load_handoff(session_key: str) -> Optional[dict]:
     except Exception as e:
         logger.debug("Failed to load handoff for %s: %s", session_key, e)
         return None
+
+
+def format_handoff_context(handoff: dict) -> str:
+    """Format a handoff summary as a context note for injection."""
+    age = handoff.get("age_seconds", 0)
+    reason = handoff.get("reason", "reset")
+    summary = handoff.get("summary", "")
+
+    # Human-readable age
+    if age < 60:
+        age_str = "just now"
+    elif age < 3600:
+        age_str = f"{int(age / 60)} minutes ago"
+    elif age < 86400:
+        hours = int(age / 3600)
+        age_str = f"{hours} hour{'s' if hours != 1 else ''} ago"
+    else:
+        days = int(age / 86400)
+        age_str = f"{days} day{'s' if days != 1 else ''} ago"
+
+    if reason == "daily":
+        reason_str = "automatically reset by the daily schedule"
+    elif reason == "idle":
+        reason_str = "automatically reset due to inactivity"
+    else:
+        reason_str = "reset by the user"
+
+    return (
+        f"[Session continuity: The previous session was {reason_str} ({age_str}). "
+        f"Here is a summary of what was happening:]\n\n{summary}"
+    )

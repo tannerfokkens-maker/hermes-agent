@@ -2765,6 +2765,19 @@ class GatewayRunner:
         except Exception as e:
             logger.debug("Gateway memory flush on reset failed: %s", e)
 
+        # Generate session handoff summary before resetting (if transcript is long enough)
+        try:
+            old_entry_for_handoff = self.session_store._entries.get(session_key)
+            if old_entry_for_handoff:
+                transcript = self.session_store.load_transcript(old_entry_for_handoff.session_id)
+                if transcript and len(transcript) > 4:
+                    from gateway.session_handoff import generate_handoff_summary, save_handoff
+                    summary = generate_handoff_summary(transcript)
+                    if summary:
+                        save_handoff(session_key, summary, "reset")
+        except Exception as e:
+            logger.debug("Session handoff generation on reset failed (non-fatal): %s", e)
+
         self._shutdown_gateway_honcho(session_key)
         self._evict_cached_agent(session_key)
         
