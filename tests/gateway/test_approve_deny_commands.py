@@ -77,20 +77,43 @@ def _make_pending_approval(command="sudo rm -rf /tmp/test", pattern_key="sudo"):
 class TestApproveCommand:
 
     @pytest.mark.asyncio
-    async def test_approve_executes_pending_command(self):
-        """Basic /approve executes the pending command."""
+    async def test_approve_executes_pending_command_and_resumes_conversation(self):
+        """Basic /approve executes the pending command and resumes via normal agent flow."""
         runner = _make_runner()
         source = _make_source()
         session_key = runner._session_key_for_source(source)
         runner._pending_approvals[session_key] = _make_pending_approval()
 
         event = _make_event("/approve")
-        with patch("tools.terminal_tool.terminal_tool", return_value="done") as mock_term:
+        with (
+            patch("tools.terminal_tool.terminal_tool", return_value="done") as mock_term,
+            patch.object(runner, "_resume_after_approved_command", AsyncMock(return_value="continued followup")) as mock_resume,
+        ):
+            result = await runner._handle_approve_command(event)
+
+        assert result == "continued followup"
+        mock_term.assert_called_once_with(command="sudo rm -rf /tmp/test", force=True)
+        mock_resume.assert_awaited_once_with(event, "sudo rm -rf /tmp/test", "done", "")
+        assert session_key not in runner._pending_approvals
+
+    @pytest.mark.asyncio
+    async def test_approve_falls_back_to_raw_output_if_resume_returns_none(self):
+        runner = _make_runner()
+        source = _make_source()
+        session_key = runner._session_key_for_source(source)
+        runner._pending_approvals[session_key] = _make_pending_approval()
+
+        event = _make_event("/approve")
+        with (
+            patch("tools.terminal_tool.terminal_tool", return_value="done") as mock_term,
+            patch.object(runner, "_resume_after_approved_command", AsyncMock(return_value=None)) as mock_resume,
+        ):
             result = await runner._handle_approve_command(event)
 
         assert "✅ Command approved and executed" in result
+        assert "done" in result
         mock_term.assert_called_once_with(command="sudo rm -rf /tmp/test", force=True)
-        assert session_key not in runner._pending_approvals
+        mock_resume.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_approve_session_remembers_pattern(self):
@@ -104,11 +127,13 @@ class TestApproveCommand:
         with (
             patch("tools.terminal_tool.terminal_tool", return_value="done"),
             patch("tools.approval.approve_session") as mock_session,
+            patch.object(runner, "_resume_after_approved_command", AsyncMock(return_value="continued session followup")) as mock_resume,
         ):
             result = await runner._handle_approve_command(event)
 
-        assert "pattern approved for this session" in result
+        assert result == "continued session followup"
         mock_session.assert_called_once_with(session_key, "sudo")
+        mock_resume.assert_awaited_once_with(event, "sudo rm -rf /tmp/test", "done", "(pattern approved for this session)")
 
     @pytest.mark.asyncio
     async def test_approve_always_approves_permanently(self):
@@ -122,11 +147,13 @@ class TestApproveCommand:
         with (
             patch("tools.terminal_tool.terminal_tool", return_value="done"),
             patch("tools.approval.approve_permanent") as mock_perm,
+            patch.object(runner, "_resume_after_approved_command", AsyncMock(return_value="continued permanent followup")) as mock_resume,
         ):
             result = await runner._handle_approve_command(event)
 
-        assert "pattern approved permanently" in result
+        assert result == "continued permanent followup"
         mock_perm.assert_called_once_with("sudo")
+        mock_resume.assert_awaited_once_with(event, "sudo rm -rf /tmp/test", "done", "(pattern approved permanently)")
 
     @pytest.mark.asyncio
     async def test_approve_no_pending(self):
@@ -218,6 +245,46 @@ class TestBareTextNoLongerApproves:
 # ------------------------------------------------------------------
 # Approval hint appended to response
 # ------------------------------------------------------------------
+
+
+class TestApprovalContinuationHelpers:
+
+    def test_build_approval_followup_message_includes_command_and_output(self):
+        runner = _make_runner()
+        msg = runner._build_approval_followup_message(
+            "sudo rm -rf /tmp/test",
+            "done",
+            "(pattern approved for this session)",
+        )
+        assert "The user approved execution of a previously requested dangerous command" in msg
+        assert "sudo rm -rf /tmp/test" in msg
+        assert "done" in msg
+        assert "pattern approved for this session" in msg
+
+    @pytest.mark.asyncio
+    async def test_resume_after_approved_command_uses_normal_agent_path_and_cleans_sentinel(self):
+        runner = _make_runner()
+        source = _make_source()
+        event = _make_event("/approve")
+        quick_key = runner._session_key_for_source(source)
+
+        async def fake_handle(followup_event, followup_source, followup_key):
+            assert followup_source == source
+            assert followup_key == quick_key
+            assert "Approved command:" in followup_event.text
+            assert "Command output:" in followup_event.text
+            return "continued"
+
+        runner._handle_message_with_agent = fake_handle
+        result = await runner._resume_after_approved_command(
+            event,
+            "sudo rm -rf /tmp/test",
+            "done",
+            "",
+        )
+
+        assert result == "continued"
+        assert quick_key not in runner._running_agents
 
 
 class TestApprovalHint:

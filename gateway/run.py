@@ -4204,6 +4204,66 @@ class GatewayRunner:
 
     _APPROVAL_TIMEOUT_SECONDS = 300  # 5 minutes
 
+    def _build_approval_followup_message(self, command: str, result: str, scope_msg: str = "") -> str:
+        """Build a synthetic follow-up turn after a dangerous command is approved.
+
+        This lets gateway approvals continue through the normal agent/session path
+        instead of dumping raw terminal output and ending the control loop.
+        """
+        output = str(result or "")
+        max_chars = 6000
+        if len(output) > max_chars:
+            head = output[:4000]
+            tail = output[-1200:]
+            output = head + "\n...[truncated for follow-up]...\n" + tail
+
+        scope_note = ""
+        if scope_msg:
+            scope_note = f" Approval scope: {scope_msg.strip('() ')}."
+
+        return (
+            "[System note: The user approved execution of a previously requested dangerous command. "
+            "The command has already been executed. Continue naturally from the prior conversation, "
+            "using the real command result below. Do not ask for approval again for this same execution." 
+            f"{scope_note}]\n\n"
+            f"Approved command:\n```\n{command}\n```\n\n"
+            f"Command output:\n```\n{output}\n```"
+        )
+
+    async def _resume_after_approved_command(
+        self,
+        event: MessageEvent,
+        command: str,
+        result: str,
+        scope_msg: str = "",
+    ) -> Optional[str]:
+        """Resume the conversation after /approve using the normal agent path."""
+        source = event.source
+        quick_key = self._session_key_for_source(source)
+        if quick_key in self._running_agents:
+            logger.warning("Approval continuation skipped because session %s is already running", quick_key)
+            return None
+
+        followup_event = MessageEvent(
+            text=self._build_approval_followup_message(command, result, scope_msg),
+            source=source,
+            raw_message=event.raw_message,
+            message_id=event.message_id,
+            media_urls=list(getattr(event, "media_urls", []) or []),
+            media_types=list(getattr(event, "media_types", []) or []),
+            reply_to_message_id=event.reply_to_message_id,
+            reply_to_text=event.reply_to_text,
+            auto_skill=event.auto_skill,
+            timestamp=event.timestamp,
+        )
+
+        self._running_agents[quick_key] = _AGENT_PENDING_SENTINEL
+        try:
+            return await self._handle_message_with_agent(followup_event, source, quick_key)
+        finally:
+            if self._running_agents.get(quick_key) is _AGENT_PENDING_SENTINEL:
+                del self._running_agents[quick_key]
+
     async def _handle_approve_command(self, event: MessageEvent) -> str:
         """Handle /approve command — execute a pending dangerous command.
 
@@ -4241,11 +4301,11 @@ class GatewayRunner:
         if args in ("always", "permanent", "permanently"):
             for pk in pattern_keys:
                 approve_permanent(pk)
-            scope_msg = " (pattern approved permanently)"
+            scope_msg = "(pattern approved permanently)"
         elif args in ("session", "ses"):
             for pk in pattern_keys:
                 approve_session(session_key, pk)
-            scope_msg = " (pattern approved for this session)"
+            scope_msg = "(pattern approved for this session)"
         else:
             # One-time approval — just approve for session so the immediate
             # replay works, but don't advertise it as session-wide
@@ -4256,7 +4316,15 @@ class GatewayRunner:
         logger.info("User approved dangerous command via /approve: %s...%s", cmd[:60], scope_msg)
         from tools.terminal_tool import terminal_tool
         result = terminal_tool(command=cmd, force=True)
-        return f"✅ Command approved and executed{scope_msg}.\n\n```\n{result[:3500]}\n```"
+
+        try:
+            resumed = await self._resume_after_approved_command(event, cmd, result, scope_msg)
+            if resumed:
+                return resumed
+        except Exception as e:
+            logger.warning("Approval continuation failed after command execution: %s", e)
+
+        return f"✅ Command approved and executed{scope_msg}.\n\n```\n{str(result)[:3500]}\n```"
 
     async def _handle_deny_command(self, event: MessageEvent) -> str:
         """Handle /deny command — reject a pending dangerous command."""
