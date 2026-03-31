@@ -1927,6 +1927,32 @@ class GatewayRunner:
 
         # Build the context prompt to inject
         context_prompt = build_session_context_prompt(context, redact_pii=_redact_pii)
+
+        # Inject previous-session handoff summary for new sessions when available.
+        # This gives the next session automatic continuity without loading the full
+        # prior transcript. For auto-resets, lazily generate the handoff from the
+        # previous session transcript if it wasn't already saved at reset time.
+        if _is_new_session:
+            try:
+                from gateway.session_handoff import (
+                    load_handoff, save_handoff, generate_handoff_summary,
+                    format_handoff_context,
+                )
+                handoff = load_handoff(session_key)
+                if not handoff:
+                    previous_session_id = getattr(session_entry, "previous_session_id", None)
+                    if previous_session_id:
+                        previous_transcript = self.session_store.load_transcript(previous_session_id)
+                        if previous_transcript and len(previous_transcript) > 4:
+                            generated = generate_handoff_summary(previous_transcript)
+                            if generated:
+                                reason = getattr(session_entry, "auto_reset_reason", None) or "reset"
+                                save_handoff(session_key, generated, reason)
+                                handoff = load_handoff(session_key)
+                if handoff and handoff.get("summary"):
+                    context_prompt = format_handoff_context(handoff) + "\n\n" + context_prompt
+            except Exception as e:
+                logger.debug("Session handoff injection failed (non-fatal): %s", e)
         
         # If the previous session expired and was auto-reset, prepend a notice
         # so the agent knows this is a fresh conversation (not an intentional /reset).
@@ -1979,6 +2005,17 @@ class GatewayRunner:
 
             session_entry.was_auto_reset = False
             session_entry.auto_reset_reason = None
+
+        # Inject session handoff summary if this is a new session and one exists
+        if _is_new_session:
+            try:
+                from gateway.session_handoff import load_handoff, format_handoff_context
+                handoff = load_handoff(session_key)
+                if handoff and handoff.get("summary"):
+                    handoff_note = format_handoff_context(handoff)
+                    context_prompt = handoff_note + "\n\n" + context_prompt
+            except Exception as e:
+                logger.debug("Session handoff injection failed (non-fatal): %s", e)
 
         # Auto-load skill for DM topic bindings (e.g., Telegram Private Chat Topics)
         # Only inject on NEW sessions — for ongoing conversations the skill content

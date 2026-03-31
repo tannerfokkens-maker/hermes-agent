@@ -816,3 +816,25 @@ class TestLastPromptTokens:
             billing_base_url=None,
             model="openai/gpt-5.4",
         )
+
+
+class TestSessionPreviousSessionId:
+    def test_reset_session_records_previous_session_id(self, tmp_path):
+        config = GatewayConfig(
+            platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")}
+        )
+        with patch("gateway.session.SessionStore._ensure_loaded"):
+            store = SessionStore(sessions_dir=tmp_path, config=config)
+
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="123",
+            user_id="u1",
+            user_name="tester",
+            chat_type="dm",
+        )
+        first = store.get_or_create_session(source)
+        second = store.reset_session(first.session_key)
+
+        assert second is not None
+        assert second.previous_session_id == first.session_id

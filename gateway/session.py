@@ -363,6 +363,7 @@ class SessionEntry:
     was_auto_reset: bool = False
     auto_reset_reason: Optional[str] = None  # "idle" or "daily"
     reset_had_activity: bool = False  # whether the expired session had any messages
+    previous_session_id: Optional[str] = None  # previous session to summarize for handoff continuity
     
     def to_dict(self) -> Dict[str, Any]:
         result = {
@@ -381,6 +382,7 @@ class SessionEntry:
             "last_prompt_tokens": self.last_prompt_tokens,
             "estimated_cost_usd": self.estimated_cost_usd,
             "cost_status": self.cost_status,
+            "previous_session_id": self.previous_session_id,
         }
         if self.origin:
             result["origin"] = self.origin.to_dict()
@@ -409,6 +411,7 @@ class SessionEntry:
             platform=platform,
             chat_type=data.get("chat_type", "dm"),
             input_tokens=data.get("input_tokens", 0),
+            previous_session_id=data.get("previous_session_id"),
             output_tokens=data.get("output_tokens", 0),
             cache_read_tokens=data.get("cache_read_tokens", 0),
             cache_write_tokens=data.get("cache_write_tokens", 0),
@@ -691,12 +694,14 @@ class SessionStore:
                     auto_reset_reason = reset_reason
                     # Track whether the expired session had any real conversation
                     reset_had_activity = entry.total_tokens > 0
+                    previous_session_id = entry.session_id
                     db_end_session_id = entry.session_id
                     self._pre_flushed_sessions.discard(entry.session_id)
             else:
                 was_auto_reset = False
                 auto_reset_reason = None
                 reset_had_activity = False
+                previous_session_id = None
 
             # Create new session
             session_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
@@ -713,6 +718,7 @@ class SessionStore:
                 was_auto_reset=was_auto_reset,
                 auto_reset_reason=auto_reset_reason,
                 reset_had_activity=reset_had_activity,
+                previous_session_id=previous_session_id,
             )
 
             self._entries[session_key] = entry
@@ -826,6 +832,7 @@ class SessionStore:
                 display_name=old_entry.display_name,
                 platform=old_entry.platform,
                 chat_type=old_entry.chat_type,
+                previous_session_id=old_entry.session_id,
             )
 
             self._entries[session_key] = new_entry

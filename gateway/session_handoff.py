@@ -52,7 +52,6 @@ def generate_handoff_summary(
     if not transcript:
         return None
 
-    # Filter to meaningful turns and serialize
     meaningful = [
         m for m in transcript
         if m.get("role") in ("user", "assistant", "tool")
@@ -61,7 +60,6 @@ def generate_handoff_summary(
     if not meaningful:
         return None
 
-    # Take last N turns to stay within reasonable input size
     if len(meaningful) > max_turns:
         meaningful = meaningful[-max_turns:]
 
@@ -77,7 +75,7 @@ def generate_handoff_summary(
     prompt = HANDOFF_SUMMARY_PROMPT.format(transcript=serialized)
 
     try:
-        import agent.auxiliary_client as _aux
+        from agent import auxiliary_client as _aux
         response = _aux.call_llm(
             task="session_handoff",
             messages=[{"role": "user", "content": prompt}],
@@ -138,7 +136,6 @@ def format_handoff_context(handoff: dict) -> str:
     reason = handoff.get("reason", "reset")
     summary = handoff.get("summary", "")
 
-    # Human-readable age
     if age < 60:
         age_str = "just now"
     elif age < 3600:
