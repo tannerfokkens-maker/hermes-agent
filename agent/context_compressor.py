@@ -271,39 +271,42 @@ PREVIOUS SUMMARY:
 NEW TURNS TO INCORPORATE:
 {content_to_summarize}
 
-Update the summary using this exact structure. PRESERVE all existing information that is still relevant. ADD new progress. Move items from "In Progress" to "Done" when completed. Remove information only if it is clearly obsolete.
+Update the summary using this exact structure. PRESERVE all existing information that is still relevant. ADD new progress. Move items from "Open Loops" to "Resolved" when completed. Remove information only if it is clearly obsolete.
 
-## Goal
-[What the user is trying to accomplish — preserve from previous summary, update if goal evolved]
+## Conversation Throughline
+[What the user is trying to accomplish, understand, decide, or process — preserve from previous summary and update if the conversation shifted]
 
-## Constraints & Preferences
-[User preferences, coding style, constraints, important decisions — accumulate across compactions]
+## User Messages & Preferences
+[Preserve ALL user requests, corrections, preferences, and direction changes verbatim or near-verbatim. These are the primary source of truth. Include exact quotes where the user specified constraints or changed direction.]
 
-## Progress
-### Done
-[Completed work — include specific file paths, commands run, results obtained]
-### In Progress
-[Work currently underway]
-### Blocked
-[Any blockers or issues encountered]
+## People & Relationships
+[Important people, relationship dynamics, social context, or recurring names that matter to the conversation. Skip if none.]
+
+## Work, Projects & References
+[Projects, files, notes, docs, services, links, or other external/reference material that matter. Include file paths and note titles when relevant, but this section should also work for non-coding conversations.]
+
+## Actions Taken
+### Resolved
+[Completed work, answers given, files changed, commands run, or decisions made]
+### Open Loops
+[What is still underway, pending, or unanswered]
+### Blockers
+[Any blockers, missing info, or reasons progress stalled]
 
 ## Key Decisions
-[Important technical decisions and why they were made]
+[Important decisions, interpretations, or framing choices and why they were made]
 
-## User Messages
-[Preserve ALL user requests, corrections, and preferences verbatim or near-verbatim. These are the primary source of truth. Include exact quotes where the user specified constraints or changed direction.]
+## Errors, Corrections & Lessons
+[Specific errors encountered, misunderstandings corrected, and approaches that worked or failed. Include concrete details that would help avoid repeating mistakes.]
 
-## Errors & Fixes
-[Specific errors encountered and how they were resolved. Include error messages, root causes, and the fix applied. Separate from general progress — these are reference material for avoiding repeated mistakes.]
-
-## Relevant Files
-[Files read, modified, or created — with brief note on each. Accumulate across compactions.]
+## Emotional / Interpersonal Context
+[Feelings, sensitivities, tensions, reassurance, or conversational tone that materially affects how the next assistant should respond. Skip if none.]
 
 ## Next Steps
-[What needs to happen next to continue the work]
+[What should happen next if the conversation continues]
 
 ## Critical Context
-[Any specific values, configuration details, or data that would be lost without explicit preservation]
+[Any specific values, configuration details, dates, or facts that would be lost without explicit preservation]
 
 Target ~{summary_budget} tokens. Be specific — include file paths, command outputs, error messages, and concrete values rather than vague descriptions.
 
@@ -317,37 +320,40 @@ TURNS TO SUMMARIZE:
 
 Use this exact structure:
 
-## Goal
-[What the user is trying to accomplish]
+## Conversation Throughline
+[What the user is trying to accomplish, understand, decide, or process]
 
-## Constraints & Preferences
-[User preferences, coding style, constraints, important decisions]
+## User Messages & Preferences
+[Preserve ALL user requests, corrections, preferences, and direction changes verbatim or near-verbatim. These are the primary source of truth. Include exact quotes where the user specified constraints or changed direction.]
 
-## Progress
-### Done
-[Completed work — include specific file paths, commands run, results obtained]
-### In Progress
-[Work currently underway]
-### Blocked
-[Any blockers or issues encountered]
+## People & Relationships
+[Important people, relationship dynamics, social context, or recurring names that matter to the conversation. Skip if none.]
+
+## Work, Projects & References
+[Projects, files, notes, docs, services, links, or other external/reference material that matter. Include file paths and note titles when relevant, but this section should also work for non-coding conversations.]
+
+## Actions Taken
+### Resolved
+[Completed work, answers given, files changed, commands run, or decisions made]
+### Open Loops
+[What is still underway, pending, or unanswered]
+### Blockers
+[Any blockers, missing info, or reasons progress stalled]
 
 ## Key Decisions
-[Important technical decisions and why they were made]
+[Important decisions, interpretations, or framing choices and why they were made]
 
-## User Messages
-[Preserve ALL user requests, corrections, and preferences verbatim or near-verbatim. These are the primary source of truth. Include exact quotes where the user specified constraints or changed direction.]
+## Errors, Corrections & Lessons
+[Specific errors encountered, misunderstandings corrected, and approaches that worked or failed. Include concrete details that would help avoid repeating mistakes.]
 
-## Errors & Fixes
-[Specific errors encountered and how they were resolved. Include error messages, root causes, and the fix applied. Separate from general progress.]
-
-## Relevant Files
-[Files read, modified, or created — with brief note on each]
+## Emotional / Interpersonal Context
+[Feelings, sensitivities, tensions, reassurance, or conversational tone that materially affects how the next assistant should respond. Skip if none.]
 
 ## Next Steps
-[What needs to happen next to continue the work]
+[What should happen next if the conversation continues]
 
 ## Critical Context
-[Any specific values, configuration details, or data that would be lost without explicit preservation]
+[Any specific values, configuration details, dates, or facts that would be lost without explicit preservation]
 
 Target ~{summary_budget} tokens. Be specific — include file paths, command outputs, error messages, and concrete values rather than vague descriptions. The goal is to prevent the next assistant from repeating work or losing important details.
 

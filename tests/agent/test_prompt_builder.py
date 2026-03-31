@@ -38,6 +38,18 @@ class TestGuidanceConstants:
         assert "like a diary" not in MEMORY_GUIDANCE
         assert ">80%" not in MEMORY_GUIDANCE
 
+    def test_memory_guidance_includes_broad_taxonomy_not_just_project_work(self):
+        assert "Think in this taxonomy" in MEMORY_GUIDANCE
+        assert "identity:" in MEMORY_GUIDANCE
+        assert "preferences & feedback:" in MEMORY_GUIDANCE
+        assert "relationships & recurring people:" in MEMORY_GUIDANCE
+        assert "reference anchors:" in MEMORY_GUIDANCE
+
+    def test_memory_guidance_warns_against_rederivable_or_stale_memory(self):
+        assert "easily re-derived from the current repo or filesystem" in MEMORY_GUIDANCE
+        assert "Record success not just failure" in MEMORY_GUIDANCE
+        assert "verify before relying on it" in MEMORY_GUIDANCE
+
     def test_session_search_guidance_is_simple_cross_session_recall(self):
         assert "relevant cross-session context exists" in SESSION_SEARCH_GUIDANCE
         assert "recent turns of the current session" not in SESSION_SEARCH_GUIDANCE

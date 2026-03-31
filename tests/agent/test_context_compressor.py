@@ -209,7 +209,7 @@ class TestSummaryPrefixNormalization:
 
 
 class TestSummaryTemplate:
-    def test_first_compaction_prompt_includes_user_messages_and_errors_sections(self):
+    def test_first_compaction_prompt_includes_broader_conversation_sections(self):
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "summary"
@@ -227,10 +227,14 @@ class TestSummaryTemplate:
             c._generate_summary(messages)
 
         prompt = mock_call.call_args.kwargs["messages"][0]["content"]
-        assert "## User Messages" in prompt
-        assert "## Errors & Fixes" in prompt
+        assert "## Conversation Throughline" in prompt
+        assert "## User Messages & Preferences" in prompt
+        assert "## People & Relationships" in prompt
+        assert "## Work, Projects & References" in prompt
+        assert "## Errors, Corrections & Lessons" in prompt
+        assert "## Emotional / Interpersonal Context" in prompt
 
-    def test_iterative_compaction_prompt_includes_user_messages_and_errors_sections(self):
+    def test_iterative_compaction_prompt_includes_broader_conversation_sections(self):
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "updated summary"
@@ -248,8 +252,12 @@ class TestSummaryTemplate:
             c._generate_summary(messages)
 
         prompt = mock_call.call_args.kwargs["messages"][0]["content"]
-        assert "## User Messages" in prompt
-        assert "## Errors & Fixes" in prompt
+        assert "## Conversation Throughline" in prompt
+        assert "## User Messages & Preferences" in prompt
+        assert "## People & Relationships" in prompt
+        assert "## Work, Projects & References" in prompt
+        assert "## Errors, Corrections & Lessons" in prompt
+        assert "## Emotional / Interpersonal Context" in prompt
 
 
 class TestCompressWithClient:
